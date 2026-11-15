@@ -17,6 +17,7 @@ void OnGameStep();
 // bd_frame_profile: around bdMainGameStep, for the [frame-phases] line.
 void FrameProfileStepBegin();
 void FrameProfileStepEnd();
+void FrameProfileRenderEnd();
 
 bool SparseFrame();
 

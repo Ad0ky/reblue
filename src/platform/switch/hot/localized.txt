@@ -639,7 +639,7 @@ bdBuildProjectionMatrix
 AnimeVar_SetColorComponents
 sub_826A0E68
 bdScriptOpNPCAction
-sub_8246B5A8
+sub_8246B5A8 hooked
 sub_82394220
 sub_8234B8A8
 sub_8213F078

@@ -46,6 +46,9 @@ constexpr u32 kDrawNoColor = 4;      // no color channel written
 constexpr u32 kDrawNoDepthTest = 8;  // depth test off (or ALWAYS)
 constexpr u32 kDrawNoDepthWrite = 16;
 constexpr u32 kDrawDepthEqual = 32;  // depth function EQUAL
+constexpr u32 kDrawStencil = 64;     // stencil test on
+// With kDrawBlend: the color blend factors (plume::RenderBlend) in bits 8-15
+// (source) and 16-23 (destination); blending with ONE and ZERO is no blend.
 
 #if defined(__SWITCH__)
 void BeginFrame(plume::RenderDevice *device, plume::RenderCommandList *list,

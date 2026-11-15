@@ -23,6 +23,7 @@
 #include "core/logging.h"
 #include "core/memory_helpers.h"
 #include "engine/engine.h"
+#include "engine/frame_interp.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
 #include "gpu/host_resource_heap.h"
@@ -217,7 +218,13 @@ REX_HOOK(bdBuildGammaRampLUT, bdBuildGammaRampLUT_hook);
 REX_HOOK(D3DQuery_Issue, D3DQuery_Issue_hook);
 REX_HOOK(D3DQuery_GetData, D3DQuery_GetData_hook);
 
-BD_NOOP_RETURN(D3DDevice_ReleaseThreadOwnership, 0);
+// A no-op that returns 0; the Draw Thread calls it right after bdRenderFrame,
+// which is where the frame profile ends its render time.
+extern "C" REX_FUNC(D3DDevice_ReleaseThreadOwnership) {
+  (void)base;
+  bd::engine::FrameProfileRenderEnd();
+  ctx.r3.u64 = 0;
+}
 
 REX_STUB(D3DDevice_SetGammaRamp_1);
 REX_STUB(D3DDevice_SetGammaRamp_0);

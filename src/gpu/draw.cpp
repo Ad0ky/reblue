@@ -429,8 +429,16 @@ bool Video::FlushRenderStateLocked(u32 device_guest,
                          u32 st = 0;
                          if (p.specConstants & kSpecConstantAlphaTest)
                            st |= pass_timer::kDrawAlphaTest;
-                         if (p.alphaBlendEnable)
-                           st |= pass_timer::kDrawBlend;
+                         // ONE/ZERO is the game's "no blend" with the
+                         // switch left on.
+                         if (p.alphaBlendEnable &&
+                             !(p.srcBlend == plume::RenderBlend::ONE &&
+                               p.destBlend == plume::RenderBlend::ZERO))
+                           st |= pass_timer::kDrawBlend |
+                                 (u32(p.srcBlend) & 0xFF) << 8 |
+                                 (u32(p.destBlend) & 0xFF) << 16;
+                         if (p.stencilEnable)
+                           st |= pass_timer::kDrawStencil;
                          if ((p.colorWriteEnable & 0xFu) == 0)
                            st |= pass_timer::kDrawNoColor;
                          if (!p.zEnable || p.zFunc == F::ALWAYS)

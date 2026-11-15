@@ -207,9 +207,18 @@ std::unordered_map<VisKey, VisTotals, VisKeyHash> g_visByState;
 u32 g_visFrames = 0;
 
 std::string StateText(u32 state) {
-  std::string s = (state & kDrawBlend)       ? "blended"
-                  : (state & kDrawAlphaTest) ? "alpha-tested"
-                                             : "opaque";
+  static const char *const kBlend[] = {
+      "?",        "ZERO",       "ONE",       "SRC_COLOR", "INV_SRC_COLOR",
+      "SRC_ALPHA", "INV_SRC_ALPHA", "DEST_ALPHA", "INV_DEST_ALPHA",
+      "DEST_COLOR", "INV_DEST_COLOR", "SRC_ALPHA_SAT", "FACTOR", "INV_FACTOR"};
+  std::string s = (state & kDrawAlphaTest) ? "alpha-tested" : "no alpha test";
+  if (state & kDrawBlend) {
+    const u32 src = (state >> 8) & 0xFF, dst = (state >> 16) & 0xFF;
+    s += std::string(", blend ") + (src < 14 ? kBlend[src] : "?") + "/" +
+         (dst < 14 ? kBlend[dst] : "?");
+  }
+  if (state & kDrawStencil)
+    s += ", stencil";
   if (state & kDrawNoColor)
     s += ", no color";
   if (state & kDrawNoDepthTest)

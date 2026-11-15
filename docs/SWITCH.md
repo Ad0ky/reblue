@@ -827,3 +827,25 @@ Measurements added for the next decision:
   shader: 59-66 % of ~1,500-1,900 draws). Whether those are occluded objects
   or passes that shade nothing by design decides what a visibility test could
   save on the Draw Thread, the GPU's vertex work and the animation.
+
+Runs of 2026-11-15 evening (7c776ec), castle street: 20-24 fps against 19-23,
+within the noise; yields 400-4,500 a second; no contended unlock left on the
+Draw Thread (~85 % busy, ~90 % before). Curves average 4.7 keys: the bisection
+rarely applies. `[frame-phases]`: the Main Thread's update is 32-35 ms for
+~100 posed objects (5,300 bones), all of them rendered by some camera; update
++ draw lists + submit are the whole 45-50 ms frame. GPU 46.5 ms a frame by
+shader: characters 13.9 ms (403 Kvtx, 68 Kpx: vertex work, 61-68 % of their
+draws shade nothing), buildings and ground 11.6 ms (2,446 Kpx on a 514 Kpx
+screen), the wind shader's foliage 6.9 ms (59 draws, 715 Kpx at twice the
+buildings' cost a pixel), shadow map 6.2 ms (1,360-1,650 draws, no pixels).
+The pixel shaders test alpha at their very end: a cut-out pixel pays for the
+whole shader. Compiled with the color output dropped (only the alpha test
+left), the three heavy pixel shaders are 4.1-4.4 KB of code against 13.3-14.3.
+
+Measurement fixes (same day): bdRenderStep is the Draw Thread's whole loop and
+never returns, so its half of `[frame-phases]` stayed at zero: the wait now
+ends at sub_8246B5A8 (both threads call it right after their wait, now
+"hooked") and the render at D3DDevice_ReleaseThreadOwnership. `[gpu-hidden-by]`
+called nearly every draw "blended" (the game leaves the switch on with
+ONE/ZERO) and hid the alpha test behind it: the rows now give the alpha test,
+the blend factors when they are not ONE/ZERO, and the stencil test.

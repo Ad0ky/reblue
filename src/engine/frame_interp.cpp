@@ -3485,12 +3485,12 @@ struct FrameProfile {
   i64 stepIn = 0, updateEnd = 0, stepOut = 0, windowStart = 0;
   i64 sumUpdate = 0, sumWait = 0, sumBuild = 0, sumSubmit = 0, sumTail = 0,
       sumBetween = 0;
-  i64 submitIn = 0, submitOut = 0;
+  i64 submitIn = 0, submitOut = 0, mainWake = 0;
   u32 steps = 0, stepIndex = 0;
   u64 posed = 0, posedBones = 0, posedUnseen = 0;
   // Draw Thread (read by the Main Thread)
-  i64 drawIn = 0, drawFirst = 0;
-  std::atomic<i64> drawOut{0}, sumDrawWait{0}, sumDrawRender{0};
+  i64 drawWake = 0, drawEnd = 0;
+  std::atomic<i64> sumDrawWait{0}, sumDrawRender{0};
   std::atomic<u32> drawSteps{0}, renderIndex{0};
   std::mutex mutex;
   std::unordered_map<u32, u32> lastRendered; // object -> renderIndex
@@ -3512,8 +3512,6 @@ REX_HOOK_RAW(bdCameraRender) {
   RegisterBoneArray(vo);
   if (FrameProfileOn() && bd::engine::IsRenderThread()) {
     FrameProfile &p = g_fp;
-    if (!p.drawFirst)
-      p.drawFirst = FrameProfile::Now();
     if (vo) {
       std::lock_guard lock(p.mutex);
       p.lastRendered[vo] = p.renderIndex.load(std::memory_order_relaxed);
@@ -3544,17 +3542,9 @@ REX_HOOK_RAW(bdRenderStep) {
     __imp__bdRenderStep(ctx, base);
     return;
   }
-  FrameProfile &p = g_fp;
-  p.drawIn = FrameProfile::Now();
-  p.drawFirst = 0;
-  p.renderIndex.fetch_add(1, std::memory_order_relaxed);
+  // bdRenderStep is the Draw Thread's whole loop (it never returns): its
+  // steps are timed by FrameProfileWake and FrameProfileRenderEnd.
   __imp__bdRenderStep(ctx, base);
-  const i64 out = FrameProfile::Now();
-  const i64 first = p.drawFirst ? p.drawFirst : out;
-  p.sumDrawWait.fetch_add(first - p.drawIn, std::memory_order_relaxed);
-  p.sumDrawRender.fetch_add(out - first, std::memory_order_relaxed);
-  p.drawSteps.fetch_add(1, std::memory_order_relaxed);
-  p.drawOut.store(out, std::memory_order_relaxed);
 }
 
 REX_EXTERN(__imp__bdVisualObjectInitBones);
@@ -3734,7 +3724,7 @@ void FrameProfileStepBegin() {
   if (!p.windowStart)
     p.windowStart = now;
   p.stepIn = now;
-  p.updateEnd = p.submitIn = p.submitOut = 0;
+  p.updateEnd = p.submitIn = p.submitOut = p.mainWake = 0;
 }
 
 void FrameProfileStepEnd() {
@@ -3744,11 +3734,12 @@ void FrameProfileStepEnd() {
   const i64 now = FrameProfile::Now();
   p.stepOut = now;
   if (p.updateEnd && p.submitIn && p.submitOut) {
-    // The wait ends when the Draw Thread's step does: what of it lies between
-    // the end of the update and the submit was waited.
-    const i64 drawOut = p.drawOut.load(std::memory_order_relaxed);
-    const i64 wait =
-        std::clamp<i64>(drawOut - p.updateEnd, 0, p.submitIn - p.updateEnd);
+    // From the end of the update to the call after the wait (a few short
+    // calls besides the wait itself).
+    const i64 wait = p.mainWake
+                         ? std::clamp<i64>(p.mainWake - p.updateEnd, 0,
+                                           p.submitIn - p.updateEnd)
+                         : 0;
     p.sumUpdate += p.updateEnd - p.stepIn;
     p.sumWait += wait;
     p.sumBuild += p.submitIn - p.updateEnd - wait;
@@ -3759,6 +3750,43 @@ void FrameProfileStepEnd() {
   ++p.stepIndex;
   if (now - p.windowStart >= 10'000'000'000ll)
     FrameProfileReport(now);
+}
+} // namespace bd::engine
+
+// Both threads call sub_8246B5A8 right after their wait for the other.
+REBLUE_HOT_DECLARE(sub_8246B5A8)
+REX_HOOK_RAW(sub_8246B5A8) {
+  if (FrameProfileOn()) {
+    FrameProfile &p = g_fp;
+    const i64 now = FrameProfile::Now();
+    if (bd::engine::IsRenderThread()) {
+      // Only the first call after a render ended (the one after the wait).
+      if (p.drawWake <= p.drawEnd) {
+        if (p.drawEnd)
+          p.sumDrawWait.fetch_add(now - p.drawEnd, std::memory_order_relaxed);
+        p.drawWake = now;
+        p.renderIndex.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else if (p.updateEnd && !p.mainWake) {
+      p.mainWake = now;
+    }
+  }
+  REBLUE_HOT_CALL(sub_8246B5A8)(ctx, base);
+}
+
+namespace bd::engine {
+// D3DDevice_ReleaseThreadOwnership: the Draw Thread's call right after
+// bdRenderFrame.
+void FrameProfileRenderEnd() {
+  if (!FrameProfileOn() || !IsRenderThread())
+    return;
+  FrameProfile &p = g_fp;
+  const i64 now = FrameProfile::Now();
+  if (p.drawWake) {
+    p.sumDrawRender.fetch_add(now - p.drawWake, std::memory_order_relaxed);
+    p.drawSteps.fetch_add(1, std::memory_order_relaxed);
+  }
+  p.drawEnd = now;
 }
 } // namespace bd::engine
 
