@@ -760,3 +760,70 @@ REBLUE_ROW (the same code by default: same compiled size in all 15) and plume
 defines REBLUE_BONE_ROW_ZERO (bd_deko3d_bone_row_zero, on with the delta
 constants). uam, folded masks + ifmerge: bd_toon_vs_env 5888 -> 5120 bytes,
 bd_shadownull_vs_env 4352 -> 3584, all 15 smaller.
+
+## What limits the frame rate, re-evaluated (2026-11-15, 1.3.6 code)
+
+From one run's rex_perfil.log and game log, per 10 s window:
+
+| Scene | fps | frame | GPU | Main Thread busy | Draw Thread busy |
+|---|---|---|---|---|---|
+| Castle main street, worst windows | 19-21 | 49-53 ms | 42-48 ms | 80-85 % | 90-93 % |
+| Rest of the castle town | 24-27 | 37-41 ms | 22-27 ms | 96-100 % | 51-88 % |
+| A later area | 26 | 38-40 ms | 28-29 ms | 87 % | 76 % |
+
+So only the worst street is GPU-bound (and the Draw Thread is saturated there
+too); everywhere else under 30 fps the Main Thread is the limit, ~70 % of it
+animation (bdAnimKeyframeSample 35 % self, the curve key search 12 %, its
+callees). The two threads' waits for each other are blocking waits
+(svcWaitProcessWideKeyAtomic), not spins. bdMainGameStep is: scene update, a
+wait for the Draw Thread's frame, the draw lists, the submit; bdRenderStep: a
+wait for the submit, the render.
+
+Changes from this pass (none touches the picture):
+
+- **Render queue hand-off** (gpu/render_queue.cpp). The Draw Thread spent
+  ~10-12 % of its samples handing work to the render thread: a batch was sent
+  every 16 draws and woke the render thread each time (~290 a frame) with the
+  signal sent under the wake lock, so the waker's unlock became a system call
+  (svcArbitrateUnlock 4-6 %); and every batch was copied into the ring (the
+  constants copied twice). Now: the signal after the lock is released, a batch
+  every 64 draws, and the batch travels as a pooled buffer the render thread
+  hands back (no second copy; the bytes outstanding are bounded like the ring
+  was).
+- **Key search** (engine/anim_curve.cpp, sub_8272EB40). Curves of 8 keys or
+  more are bisected: the scan stops at the first key with
+  float(time - key time * scale) under the epsilon, which never increases
+  along key times that never decrease (checked once per key array, 16-bit
+  compares). Host test against the linear scan: 3,000,000 random curves
+  (sorted and not, negative scales, NaN times, times on a key), no difference.
+  The hooks themselves are now a test and a call; the start-up comparison with
+  the game's code (and its 2.8 KB context copy) moved to a cold function. The
+  stderr line now also gives the average keys per curve and where the time
+  fell, to judge the bisection.
+- **Sleep** (core/threading.cpp). The game's Sleep(ms) ended in a 1.5 ms spin
+  whose "pause" is a yield system call on the Switch: the two ADX threads made
+  180,000-440,000 yields a second at the game threads' priority. On the Switch
+  it is now one timer sleep (bd_sleep_spin = true restores the spin).
+- **Owed flush-mode switches** (tools/switch/localize.py). See the comment at
+  FLUSH_SKIP_MAX. 10 copies changed, bdAnimKeyframeSample among them (11
+  checked statements, its three vector sequences): its six FPCR writes a call
+  were ~15 % of its samples. localize_check.py on AArch64 (qemu), 300 runs each,
+  now also comparing the float mode handed to every callee and to the caller:
+  the 10 changed copies behave as before the change.
+  Found on the way, not caused by it and still open: sub_82279250's copy
+  differs from the original in 7 of 300 runs (f13 and a stack word), with the
+  flush skip off as well.
+
+Measurements added for the next decision:
+
+- `bd_frame_profile = true`: a `[frame-phases]` line every 10 s with the Main
+  Thread's update / wait / draw lists / submit, the Draw Thread's wait /
+  render, and the objects posed per step against those no camera rendered in
+  the last 3 frames.
+- `bd_gpu_profile = 2`: `[gpu-hidden-by]` rows, the hidden-draw statistics by
+  render target, pixel shader and render state (opaque / alpha-tested /
+  blended, color and depth writes). Earlier runs: 60-75 % of the castle
+  street's draws shade no pixel, with 65-77 % of the vertices (toon pixel
+  shader: 59-66 % of ~1,500-1,900 draws). Whether those are occluded objects
+  or passes that shade nothing by design decides what a visibility test could
+  save on the Draw Thread, the GPU's vertex work and the animation.

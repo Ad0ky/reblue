@@ -85,6 +85,8 @@ static unsigned long long HashRegs(const PPCContext &c) {
   const PPCRegister *f[] = {&c.f0,&c.f1,&c.f2,&c.f3,&c.f4,&c.f5,&c.f6,&c.f7,&c.f8,&c.f9,&c.f10,&c.f11,&c.f12,&c.f13};
   for (auto *x : f) addf64(x->u64);
   for (const PPCVRegister *x : {VLIST128C}) addv(x);
+  // The float mode a callee or the caller is handed (flush-to-zero on/off).
+  { const unsigned fm = (c.fpscr.csr & c.fpscr.FlushMask) == c.fpscr.FlushMask; add(&fm, 4); }
   return h;
 }
 static void DiffRegs(const PPCContext &a, const PPCContext &b) {

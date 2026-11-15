@@ -14,6 +14,9 @@ namespace bd::engine {
 // Call once per bdMainGameStep iteration, before the engine's logic block:
 // advances the tick clock and releases anything the interpolator deferred.
 void OnGameStep();
+// bd_frame_profile: around bdMainGameStep, for the [frame-phases] line.
+void FrameProfileStepBegin();
+void FrameProfileStepEnd();
 
 bool SparseFrame();
 

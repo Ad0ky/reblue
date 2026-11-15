@@ -25,6 +25,7 @@
 #include "gpu/pass_timer.h"
 #include "gpu/pipeline/pipeline_cache.h"
 #include "gpu/pipeline/pso_recorder.h"
+#include "gpu/shaders/shader_constants.h"
 
 namespace bd::gpu {
 namespace {
@@ -421,7 +422,25 @@ bool Video::FlushRenderStateLocked(u32 device_guest,
                        s.pipelineState.vertexShader,
                        s.pipelineState.pixelShader,
                        captured ? captured->vsBool[0] : 0u,
-                       captured ? captured->psBool[0] : 0u);
+                       captured ? captured->psBool[0] : 0u,
+                       [&] {
+                         const auto &p = s.pipelineState;
+                         using F = plume::RenderComparisonFunction;
+                         u32 st = 0;
+                         if (p.specConstants & kSpecConstantAlphaTest)
+                           st |= pass_timer::kDrawAlphaTest;
+                         if (p.alphaBlendEnable)
+                           st |= pass_timer::kDrawBlend;
+                         if ((p.colorWriteEnable & 0xFu) == 0)
+                           st |= pass_timer::kDrawNoColor;
+                         if (!p.zEnable || p.zFunc == F::ALWAYS)
+                           st |= pass_timer::kDrawNoDepthTest;
+                         if (!p.zEnable || !p.zWriteEnable)
+                           st |= pass_timer::kDrawNoDepthWrite;
+                         if (p.zEnable && p.zFunc == F::EQUAL)
+                           st |= pass_timer::kDrawDepthEqual;
+                         return st;
+                       }());
   return true;
 }
 

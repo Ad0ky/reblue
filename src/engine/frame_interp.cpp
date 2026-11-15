@@ -3457,12 +3457,68 @@ REX_HOOK_RAW(bdDrawRecordListReplay) {
   t_inRecordReplay = false;
 }
 
+// ---- frame phases (bd_frame_profile) ----
+//
+// Where a frame's time goes on the game's two threads, every 10 s in the log.
+// bdMainGameStep: the scene update (the animation), a wait for the Draw
+// Thread to finish the frame it is rendering, the draw lists for the next
+// one, the submit. bdRenderStep: a wait for the Main Thread's submit, then the
+// render. The frame lasts as long as the slower chain, so this says which
+// thread's work a change has to shorten (2026-11-15: the profile samples only
+// give each thread's total).
+// Also: the objects posed each step (bdVisualObjectInitBones) and how many of
+// them no camera rendered in the last frames (bdCameraRender, any pass): the
+// animation work a visibility test could skip.
+REXCVAR_DEFINE_BOOL(bd_frame_profile, false, "Switch",
+                    "Frame phases of the Main and Draw threads in the log "
+                    "every 10 s ([frame-phases]).");
+
+namespace {
+struct FrameProfile {
+  using Clock = std::chrono::steady_clock;
+  static i64 Now() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               Clock::now().time_since_epoch())
+        .count();
+  }
+  // Main Thread
+  i64 stepIn = 0, updateEnd = 0, stepOut = 0, windowStart = 0;
+  i64 sumUpdate = 0, sumWait = 0, sumBuild = 0, sumSubmit = 0, sumTail = 0,
+      sumBetween = 0;
+  i64 submitIn = 0, submitOut = 0;
+  u32 steps = 0, stepIndex = 0;
+  u64 posed = 0, posedBones = 0, posedUnseen = 0;
+  // Draw Thread (read by the Main Thread)
+  i64 drawIn = 0, drawFirst = 0;
+  std::atomic<i64> drawOut{0}, sumDrawWait{0}, sumDrawRender{0};
+  std::atomic<u32> drawSteps{0}, renderIndex{0};
+  std::mutex mutex;
+  std::unordered_map<u32, u32> lastRendered; // object -> renderIndex
+};
+FrameProfile g_fp;
+
+bool FrameProfileOn() {
+  static const bool on = REXCVAR_GET(bd_frame_profile);
+  return on;
+}
+
+} // namespace
+
 REBLUE_HOT_DECLARE(bdCameraRender)
 REX_HOOK_RAW(bdCameraRender) {
   const u32 vo = ctx.r3.u32;
   const bool outer = !t_inCameraRender;
   t_inCameraRender = true;
   RegisterBoneArray(vo);
+  if (FrameProfileOn() && bd::engine::IsRenderThread()) {
+    FrameProfile &p = g_fp;
+    if (!p.drawFirst)
+      p.drawFirst = FrameProfile::Now();
+    if (vo) {
+      std::lock_guard lock(p.mutex);
+      p.lastRendered[vo] = p.renderIndex.load(std::memory_order_relaxed);
+    }
+  }
   REBLUE_HOT_CALL(bdCameraRender)(ctx, base);
   if (outer)
     t_inCameraRender = false;
@@ -3473,20 +3529,52 @@ REX_HOOK_RAW(bdFrameSubmitAndDebugHUD) {
   g_swapTickDue = g_drawTickDue;
   g_drawTickDue = bd::engine::TickDue();
   bd::engine::PublishRenderClock();
+  const bool profile = FrameProfileOn();
+  if (profile)
+    g_fp.submitIn = FrameProfile::Now();
   __imp__bdFrameSubmitAndDebugHUD(ctx, base);
+  if (profile)
+    g_fp.submitOut = FrameProfile::Now();
 }
 
 REX_EXTERN(__imp__bdRenderStep);
 REX_HOOK_RAW(bdRenderStep) {
   bd::engine::BindRenderThread();
+  if (!FrameProfileOn()) {
+    __imp__bdRenderStep(ctx, base);
+    return;
+  }
+  FrameProfile &p = g_fp;
+  p.drawIn = FrameProfile::Now();
+  p.drawFirst = 0;
+  p.renderIndex.fetch_add(1, std::memory_order_relaxed);
   __imp__bdRenderStep(ctx, base);
+  const i64 out = FrameProfile::Now();
+  const i64 first = p.drawFirst ? p.drawFirst : out;
+  p.sumDrawWait.fetch_add(first - p.drawIn, std::memory_order_relaxed);
+  p.sumDrawRender.fetch_add(out - first, std::memory_order_relaxed);
+  p.drawSteps.fetch_add(1, std::memory_order_relaxed);
+  p.drawOut.store(out, std::memory_order_relaxed);
 }
 
 REX_EXTERN(__imp__bdVisualObjectInitBones);
 REX_HOOK_RAW(bdVisualObjectInitBones) {
+  const u32 vo = ctx.r3.u32;
   t_boneWriter = true;
   __imp__bdVisualObjectInitBones(ctx, base);
   t_boneWriter = false;
+  if (FrameProfileOn() && vo && !bd::engine::IsRenderThread()) {
+    FrameProfile &p = g_fp;
+    const u32 bones = bd::mem::try_load<u32>(vo + kVOBoneCount);
+    ++p.posed;
+    if (bones <= kMaxBoneMatrices)
+      p.posedBones += bones;
+    std::lock_guard lock(p.mutex);
+    const auto it = p.lastRendered.find(vo);
+    if (it == p.lastRendered.end() ||
+        p.renderIndex.load(std::memory_order_relaxed) - it->second > 3)
+      ++p.posedUnseen;
+  }
 }
 
 namespace {
@@ -3602,3 +3690,83 @@ u32 rex_QueryPerformanceFrequency_hook(u32 lpFrequency) {
   return 1;
 }
 REX_HOOK(rex_QueryPerformanceFrequency, rex_QueryPerformanceFrequency_hook);
+
+// ---- frame phases: the report and the step ends (the rest is above) ----
+namespace {
+void FrameProfileReport(i64 now) {
+  FrameProfile &p = g_fp;
+  const double s = double(now - p.windowStart) / 1e9;
+  const double n = p.steps ? double(p.steps) : 1.0;
+  const u32 draws = p.drawSteps.exchange(0);
+  const double dn = draws ? double(draws) : 1.0;
+  BD_INFO("[frame-phases] {:.1f} s, {} steps: main thread update {:.1f} ms, "
+          "waits for the draw thread {:.1f}, draw lists {:.1f}, submit {:.1f}, "
+          "rest of the step {:.1f}, between steps {:.1f} | draw thread ({} "
+          "steps): waits for the main thread {:.1f} ms, renders {:.1f} | "
+          "{:.0f} objects posed per step ({:.0f} bones), {:.0f} of them not "
+          "rendered by any camera in the last 3 frames",
+          s, p.steps, p.sumUpdate / n / 1e6, p.sumWait / n / 1e6,
+          p.sumBuild / n / 1e6, p.sumSubmit / n / 1e6, p.sumTail / n / 1e6,
+          p.sumBetween / n / 1e6, draws,
+          double(p.sumDrawWait.exchange(0)) / dn / 1e6,
+          double(p.sumDrawRender.exchange(0)) / dn / 1e6, double(p.posed) / n,
+          double(p.posedBones) / n, double(p.posedUnseen) / n);
+  p.sumUpdate = p.sumWait = p.sumBuild = p.sumSubmit = p.sumTail =
+      p.sumBetween = 0;
+  p.steps = 0;
+  p.posed = p.posedBones = p.posedUnseen = 0;
+  p.windowStart = now;
+  std::lock_guard lock(p.mutex);
+  const u32 index = p.renderIndex.load(std::memory_order_relaxed);
+  for (auto it = p.lastRendered.begin(); it != p.lastRendered.end();)
+    it = index - it->second > 600 ? p.lastRendered.erase(it) : std::next(it);
+}
+} // namespace
+
+namespace bd::engine {
+void FrameProfileStepBegin() {
+  if (!FrameProfileOn())
+    return;
+  FrameProfile &p = g_fp;
+  const i64 now = FrameProfile::Now();
+  if (p.stepOut)
+    p.sumBetween += now - p.stepOut;
+  if (!p.windowStart)
+    p.windowStart = now;
+  p.stepIn = now;
+  p.updateEnd = p.submitIn = p.submitOut = 0;
+}
+
+void FrameProfileStepEnd() {
+  if (!FrameProfileOn())
+    return;
+  FrameProfile &p = g_fp;
+  const i64 now = FrameProfile::Now();
+  p.stepOut = now;
+  if (p.updateEnd && p.submitIn && p.submitOut) {
+    // The wait ends when the Draw Thread's step does: what of it lies between
+    // the end of the update and the submit was waited.
+    const i64 drawOut = p.drawOut.load(std::memory_order_relaxed);
+    const i64 wait =
+        std::clamp<i64>(drawOut - p.updateEnd, 0, p.submitIn - p.updateEnd);
+    p.sumUpdate += p.updateEnd - p.stepIn;
+    p.sumWait += wait;
+    p.sumBuild += p.submitIn - p.updateEnd - wait;
+    p.sumSubmit += p.submitOut - p.submitIn;
+    p.sumTail += now - p.submitOut;
+    ++p.steps;
+  }
+  ++p.stepIndex;
+  if (now - p.windowStart >= 10'000'000'000ll)
+    FrameProfileReport(now);
+}
+} // namespace bd::engine
+
+REBLUE_HOT_DECLARE(bdSoundCueUpdate)
+REX_HOOK_RAW(bdSoundCueUpdate) {
+  REBLUE_HOT_CALL(bdSoundCueUpdate)(ctx, base);
+  // The last call of bdMainGameStep's update section.
+  if (FrameProfileOn() && g_fp.stepIn && !g_fp.updateEnd &&
+      !bd::engine::IsRenderThread())
+    g_fp.updateEnd = FrameProfile::Now();
+}

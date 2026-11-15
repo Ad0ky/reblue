@@ -14,6 +14,7 @@
 
 #include "core/logging.h"
 
+#include <rex/cvar.h>
 #include <rex/ppc.h>
 #include <rex/system/xthread.h>
 #include <rex/types.h>
@@ -112,6 +113,10 @@ void TerminateProcessNow(int exit_code) {
 
 } // namespace bd
 
+REXCVAR_DEFINE_BOOL(bd_sleep_spin, false, "Switch",
+                    "The game's Sleep(ms) ends in a spin of yields, as on PC "
+                    "(false: one timer sleep to the wake-up time).");
+
 // PPC kernel bypass for Sleep.
 u32 Sleep_hook(u32 ms) {
   bd::EnableHighResTimer();
@@ -123,6 +128,19 @@ u32 Sleep_hook(u32 ms) {
 
   auto target =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(u32(ms));
+
+#if defined(__SWITCH__)
+  // Horizon's sleep is a timer wait that ends on time, so the spin below has
+  // nothing to make up for, and its "pause" here is a yield system call: the
+  // two ADX threads spent the last 1.5 ms of every Sleep in 180,000-440,000
+  // yields a second, at the priority of the game's threads and on their cores
+  // (rex_perfil.log, 2026-11-15). bd_sleep_spin = true keeps the spin.
+  static const bool spin = REXCVAR_GET(bd_sleep_spin);
+  if (!spin) {
+    std::this_thread::sleep_until(target);
+    return 0;
+  }
+#endif
 
   if (ms >= 2) {
     std::this_thread::sleep_for(std::chrono::milliseconds(u32(ms)) -

@@ -165,7 +165,11 @@ constexpr u32 kMaxVisDraws = 8190;
 
 struct VisSlot {
   std::unique_ptr<plume::RenderQueryPool> counters; // 2 per report
-  std::vector<std::pair<u64, u64>> draws;           // ps, vs per draw
+  struct Draw {
+    u64 ps, vs;
+    u32 state, target;
+  };
+  std::vector<Draw> draws;
   bool open = false;
   bool ready = false;
 };
@@ -182,7 +186,40 @@ struct VisTotals {
   u64 tinyVertices = 0;
 };
 std::unordered_map<u64, VisTotals> g_visTotals;
+// The same draws by render target, pixel shader and render state
+// (2026-11-15): 60-75% of the castle street's draws shade no pixel, and
+// whether those are occluded objects or passes that write no color (a depth
+// pass shades nothing by design) decides what a visibility test could save.
+struct VisKey {
+  u64 ps;
+  u32 state, target;
+  bool operator==(const VisKey &o) const {
+    return ps == o.ps && state == o.state && target == o.target;
+  }
+};
+struct VisKeyHash {
+  size_t operator()(const VisKey &k) const {
+    return size_t(k.ps * 0x9E3779B97F4A7C15ull ^ (u64(k.state) << 32) ^
+                  k.target);
+  }
+};
+std::unordered_map<VisKey, VisTotals, VisKeyHash> g_visByState;
 u32 g_visFrames = 0;
+
+std::string StateText(u32 state) {
+  std::string s = (state & kDrawBlend)       ? "blended"
+                  : (state & kDrawAlphaTest) ? "alpha-tested"
+                                             : "opaque";
+  if (state & kDrawNoColor)
+    s += ", no color";
+  if (state & kDrawNoDepthTest)
+    s += ", no depth test";
+  else if (state & kDrawDepthEqual)
+    s += ", depth EQUAL";
+  if (state & kDrawNoDepthWrite)
+    s += ", no depth write";
+  return s;
+}
 
 void ReportVisibility(double window_s) {
   if (!g_visFrames)
@@ -219,7 +256,29 @@ void ReportVisibility(double window_s) {
             t->vertices ? 100.0 * double(t->tinyVertices) / double(t->vertices) : 0.0,
             t->vertices / f / 1e3, t->pixels / f / 1e3);
   }
+  std::vector<std::pair<VisKey, VisTotals *>> by;
+  for (auto &[key, t] : g_visByState)
+    by.emplace_back(key, &t);
+  std::sort(by.begin(), by.end(), [](const auto &a, const auto &b) {
+    return a.second->draws > b.second->draws;
+  });
+  shown = 0;
+  for (auto &[key, t] : by) {
+    if (shown++ == 16)
+      break;
+    BD_INFO("[gpu-hidden-by]   {:6.1f} draws/frame, hidden {:5.1f}% (vertices "
+            "{:5.1f}%), 1-16 px {:5.1f}%, {:6.1f} Kvtx {:7.1f} Kpx /frame  ps "
+            "{:016x}  {}  in {}",
+            t->draws / f,
+            t->draws ? 100.0 * double(t->hidden) / double(t->draws) : 0.0,
+            t->vertices ? 100.0 * double(t->hiddenVertices) / double(t->vertices) : 0.0,
+            t->draws ? 100.0 * double(t->tiny) / double(t->draws) : 0.0,
+            t->vertices / f / 1e3, t->pixels / f / 1e3, key.ps,
+            StateText(key.state),
+            key.target < g_targetNames.size() ? g_targetNames[key.target] : "?");
+  }
   g_visTotals.clear();
+  g_visByState.clear();
   g_visFrames = 0;
 }
 
@@ -239,16 +298,20 @@ void CollectVisibility(u32 slot_index) {
     const u64 pa = c[2 * i], pb = c[2 * (i + 1)];
     const u64 va = c[2 * i + 1], vb = c[2 * (i + 1) + 1];
     const u64 px = pb >= pa ? pb - pa : 0, vtx = vb >= va ? vb - va : 0;
-    VisTotals &t = g_visTotals[slot.draws[i].first];
-    ++t.draws;
-    t.pixels += px;
-    t.vertices += vtx;
-    if (px == 0) {
-      ++t.hidden;
-      t.hiddenVertices += vtx;
-    } else if (px <= 16) {
-      ++t.tiny;
-      t.tinyVertices += vtx;
+    const VisSlot::Draw &d = slot.draws[i];
+    for (VisTotals *tp :
+         {&g_visTotals[d.ps], &g_visByState[VisKey{d.ps, d.state, d.target}]}) {
+      VisTotals &t = *tp;
+      ++t.draws;
+      t.pixels += px;
+      t.vertices += vtx;
+      if (px == 0) {
+        ++t.hidden;
+        t.hiddenVertices += vtx;
+      } else if (px <= 16) {
+        ++t.tiny;
+        t.tinyVertices += vtx;
+      }
     }
   }
   ++g_visFrames;
@@ -657,6 +720,10 @@ void MarkTargets(plume::RenderCommandList *list, u32 slot_index,
     return;
   std::string label = Label(rt, ds);
   ShaderSlot &shaders = g_shaderSlots[slot_index];
+#if defined(PLUME_DEKO3D)
+  if (g_visSlots[slot_index].open)
+    g_currentTarget = TargetIndex(label);
+#endif
   if (shaders.open) {
     g_currentTarget = TargetIndex(label);
     Segment seg;
@@ -668,7 +735,7 @@ void MarkTargets(plume::RenderCommandList *list, u32 slot_index,
 
 void MarkDraw(plume::RenderCommandList *list, u32 slot_index,
               const GuestShader *vs, const GuestShader *ps, u32 vs_bool,
-              u32 ps_bool) {
+              u32 ps_bool, u32 state) {
   if (slot_index >= kNumFrames)
     return;
 #if defined(PLUME_DEKO3D)
@@ -676,7 +743,7 @@ void MarkDraw(plume::RenderCommandList *list, u32 slot_index,
   if (vis.open && list && vis.draws.size() < kMaxVisDraws) {
     plume::Deko3DReportShaderCounters(list, vis.counters.get(),
                                       u32(vis.draws.size()));
-    vis.draws.emplace_back(ShaderHash(ps), ShaderHash(vs));
+    vis.draws.push_back({ShaderHash(ps), ShaderHash(vs), state, g_currentTarget});
   }
 #endif
   ShaderSlot &slot = g_shaderSlots[slot_index];

@@ -224,7 +224,7 @@ def localize(name, body, volatile=False):
     final = []
     for i, line in enumerate(out):
         final.append(line.replace('@WB@', wb(wbs[i])).replace('@RL@', rl(rls[i])))
-    final = speculate_flush(final)
+    final, owed = speculate_flush(final)
 
     head = [f'// {name}: {len(regs)} registers localized, {len(callees)} callees, '
             f'{len(loop_heads)} loop heads, ' + ('changed-only syncs' if exact else 'full syncs'),
@@ -234,6 +234,8 @@ def localize(name, body, volatile=False):
             head.append(f'\t{reg_type(r)} l_{r} = ctx.{r};')
         else:
             head.append(f'\t{reg_type(r)} l_{r}{{}};')
+    if owed:
+        head.append('\tbool nz_owed = false;')
     return (callees, head + final + ['}']), None
 
 
@@ -248,8 +250,21 @@ def localize(name, body, volatile=False):
 # the switches as before. Only sequences of at most FLUSH_SKIP_MAX operations,
 # each of a form below, are taken: past that the checks cost more than the two
 # writes they save.
+#
+# 2026-11-15, owed switches: a sequence that leaves straight-line code may
+# also be taken when some path from there meets something the mode affects (a
+# float operation, a call, the return) before any flush-mode call. The copy
+# then keeps a flag, nz_owed: set after such a sequence, cleared at every
+# flush-mode call, and tested just before each statement such a path can
+# reach first, which turns flush mode on there if it is still owed (the mode
+# the original was in). bdAnimKeyframeSample's three vector sequences, one
+# and five operations each, are of this kind (their paths reach the return):
+# their switches were ~15% of that copy's samples, six FPCR writes a call
+# (Main Thread, castle town, 2026-11-15). The limit went from 4 to 5 for them.
 
-FLUSH_SKIP_MAX = 4
+FLUSH_SKIP_MAX = 5
+FLUSH_OWED = ('\t{ if (nz_owed) { REBLUE_FP_FENCE(); ctx.fpscr.enableFlushMode(); REBLUE_FP_FENCE(); '
+              'nz_owed = false; } }')
 FLUSH_ON = re.compile(r'^\tREBLUE_FP_FENCE\(\); ctx\.fpscr\.(enableFlushMode(?:Unconditional)?)\(\); REBLUE_FP_FENCE\(\);$')
 FLUSH_OFF = re.compile(r'^\tREBLUE_FP_FENCE\(\); ctx\.fpscr\.disableFlushMode(?:Unconditional)?\(\); REBLUE_FP_FENCE\(\);$')
 FZ_OPS = {'mul', 'add', 'sub', 'div', 'max', 'min', 'cmpeq', 'cmpgt', 'cmpge',
@@ -366,9 +381,12 @@ def _fz_free(s):
     return all(fn in FZ_NEUTRAL for fn in SIMDE_CALL.findall(s))
 
 
-def _switch_comes_first(lines, start, labels):
+def _switch_comes_first(lines, start, labels, frontier=None):
     """Every path from lines[start] reaches a flush-mode call before anything
-    flush-to-zero affects (and before a call or a return)."""
+    flush-to-zero affects (and before a call or a return). With 'frontier' (a
+    set), the first statement of each path that does not is added to it
+    instead, and False is only for a flow that cannot be followed or a
+    statement nothing can be put in front of."""
     stack, seen = [start], set()
     while stack:
         k = stack.pop()
@@ -395,7 +413,10 @@ def _switch_comes_first(lines, start, labels):
             if LABEL.match(s) or s.strip() == 'REBLUE_LOOP_BARRIER();' or _fz_free(s):
                 k += 1
                 continue
-            return False
+            if frontier is None or re.match(r'\s*(?:(?:else|case|default|while)\b|\})', s):
+                return False
+            frontier.add(k)
+            break
     return True
 
 
@@ -436,7 +457,10 @@ def _may_fuse(line, mul_dst, addsub_src):
 
 
 def speculate_flush(lines):
+    """The lines with the sequences taken, and whether the copy needs the
+    nz_owed flag."""
     mul_dst, addsub_src = _fusion_sets(lines)
+    owed_at = set()  # statements that get FLUSH_OWED in front
     labels = {}
     for k, s in enumerate(lines):
         m = LABEL.match(s)
@@ -446,6 +470,8 @@ def speculate_flush(lines):
     while i < len(lines):
         m = FLUSH_ON.match(lines[i])
         if not m:
+            if i in owed_at:
+                out.append(FLUSH_OWED)
             out.append(lines[i])
             i += 1
             continue
@@ -460,7 +486,12 @@ def speculate_flush(lines):
                 end = 'switch'
                 break
             if LABEL.match(s) or FLOW_GOTO.match(s) or FLOW_IF_GOTO.match(s):
-                end = 'flow' if _switch_comes_first(lines, j, labels) else None
+                if _switch_comes_first(lines, j, labels):
+                    end = 'flow'
+                else:
+                    front = set()
+                    if _switch_comes_first(lines, j, labels, front):
+                        end = 'owed'
                 break
             if ('ctx.' in s or 'FlushMode' in s
                     or re.match(r'\s*(?:(?:if|else|for|while|switch|do|return)\b|[{}])', s)
@@ -485,6 +516,72 @@ def speculate_flush(lines):
             out.append('\tREBLUE_FP_FENCE(); ctx.fpscr.disableFlushMode(); REBLUE_FP_FENCE();')
             i = j + 1
         else:
+            if end == 'owed':
+                # A statement that fell back has turned the mode on itself;
+                # the flag then only costs the test.
+                out.append('\tnz_owed = true;')
+                owed_at |= front
+            i = j
+    if not owed_at:
+        return out, False
+    # Statements a later sequence owes to may lie behind it (a jump back), and
+    # every flush-mode call left in the copy settles the debt: emit again with
+    # the whole set known.
+    return _emit_with_owed(lines, labels, mul_dst, addsub_src, owed_at), True
+
+
+def _emit_with_owed(lines, labels, mul_dst, addsub_src, owed_at):
+    out, i = [], 0
+    while i < len(lines):
+        m = FLUSH_ON.match(lines[i])
+        if not m:
+            if i in owed_at:
+                out.append(FLUSH_OWED)
+            s = lines[i]
+            if FLUSH_OFF.match(s):
+                s += ' nz_owed = false;'
+            out.append(s)
+            i += 1
+            continue
+        j, body, ops, end, front = i + 1, [], 0, None, set()
+        while j < len(lines):
+            s = lines[j]
+            if FLUSH_OFF.match(s):
+                end = 'switch'
+                break
+            if LABEL.match(s) or FLOW_GOTO.match(s) or FLOW_IF_GOTO.match(s):
+                if _switch_comes_first(lines, j, labels):
+                    end = 'flow'
+                elif _switch_comes_first(lines, j, labels, front):
+                    end = 'owed'
+                break
+            if ('ctx.' in s or 'FlushMode' in s
+                    or re.match(r'\s*(?:(?:if|else|for|while|switch|do|return)\b|[{}])', s)
+                    or re.search(r'\b(?:double|float)\(|\.f64\b|(?<![.\w])(?:l_)?f\d+\.', s)):
+                break
+            st = _fz_statement(s)
+            if st is False or (st is not None and _may_fuse(s, mul_dst, addsub_src)):
+                break
+            if st is None:
+                body.append(s)
+            else:
+                body.append(st[0])
+                ops += st[1]
+            j += 1
+        if end is None or ops == 0 or ops > FLUSH_SKIP_MAX:
+            # Left as it is: the mode is on from here, nothing is owed.
+            out.append(lines[i] + ' nz_owed = false;')
+            i += 1
+            continue
+        assert front <= owed_at
+        out.append(f'\tREBLUE_FP_FENCE(); if (!g_flush_skip) ctx.fpscr.{m.group(1)}(); REBLUE_FP_FENCE();')
+        out += body
+        if end == 'switch':
+            out.append('\tREBLUE_FP_FENCE(); ctx.fpscr.disableFlushMode(); REBLUE_FP_FENCE(); nz_owed = false;')
+            i = j + 1
+        else:
+            if end == 'owed':
+                out.append('\tnz_owed = true;')
             i = j
     return out
 

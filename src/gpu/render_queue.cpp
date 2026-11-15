@@ -24,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <rex/cvar.h>
 
@@ -109,10 +110,17 @@ std::atomic<u64> g_stat_issued{0}, g_stat_syncs{0}, g_stat_sync_us{0},
 
 inline u32 AlignUp(u32 v) { return (v + kAlign - 1) & ~(kAlign - 1); }
 
+// The signal goes out after the lock is released: signalled under it, the
+// render thread (higher priority) wakes straight into the lock its waker still
+// holds, and the waker's unlock becomes a system call (svcArbitrateUnlock,
+// 4-6% of the Draw Thread's samples in the castle street, 2026-11-15). Taking
+// the lock first is what makes the wake safe: the render thread sets
+// 'sleeping' and reads 'published' under it, so once we hold it the thread
+// is either waiting (and gets the signal) or has seen our records.
 void Notify() {
   if (g_ring.sleeping.load(std::memory_order_seq_cst)) {
     g_ring.sinceWake = 0;
-    std::lock_guard lock(g_ring.wake_mutex);
+    { std::lock_guard lock(g_ring.wake_mutex); }
     g_ring.wake.notify_one();
   }
 }
@@ -272,8 +280,19 @@ void Commit(bool kick) {
 
 // A thread's records not sent to the ring yet. Each one: a 32-byte prefix
 // (size, payload offset, payload size, invoke), the closure, the payload.
-struct Batch {
+//
+// The records live in a pooled buffer and the ring record only carries the
+// buffer: the render thread runs it and hands it back. Before 2026-11-15 the
+// batch was copied into the ring (every constant block copied twice on the
+// Draw Thread, ~2-4% of it in the castle street) and sent every 16 draws,
+// each send a wake of the render thread (~290 a frame there).
+struct Buffer {
   std::unique_ptr<u8[]> storage;
+  u8 *data = nullptr;
+  u32 capacity = 0;
+};
+struct Batch {
+  Buffer *buffer = nullptr;
   u8 *data = nullptr;
   u32 capacity = 0;
   u32 used = 0;
@@ -281,8 +300,45 @@ struct Batch {
   u32 draws = 0; // since the batch was last sent
 };
 thread_local Batch t_batch;
-constexpr u32 kBatchSend = 32 * 1024; // sent on when it grows past this
-constexpr u32 kDrawsPerSend = 16;      // or after this many draws
+constexpr u32 kBatchSend = 64 * 1024;  // sent on when it grows past this
+constexpr u32 kDrawsPerSend = 64;       // or after this many draws
+constexpr u32 kBufferBytes = 256 * 1024;
+
+std::mutex g_pool_mutex;
+std::vector<Buffer *> g_pool;
+// Bytes of batches sent and not run yet: what the ring's size used to bound.
+std::atomic<u64> g_outstanding{0};
+
+void SizeBuffer(Buffer &b, u32 cap, const u8 *keep, u32 keep_bytes) {
+  std::unique_ptr<u8[]> storage(new u8[cap + kAlign]);
+  auto addr = reinterpret_cast<uintptr_t>(storage.get());
+  u8 *data =
+      reinterpret_cast<u8 *>((addr + kAlign - 1) & ~uintptr_t(kAlign - 1));
+  if (keep_bytes)
+    std::memcpy(data, keep, keep_bytes);
+  b.storage = std::move(storage);
+  b.data = data;
+  b.capacity = cap;
+}
+
+Buffer *TakeBuffer() {
+  {
+    std::lock_guard lock(g_pool_mutex);
+    if (!g_pool.empty()) {
+      Buffer *b = g_pool.back();
+      g_pool.pop_back();
+      return b;
+    }
+  }
+  auto *b = new Buffer;
+  SizeBuffer(*b, kBufferBytes, nullptr, 0);
+  return b;
+}
+
+void ReturnBuffer(Buffer *b) {
+  std::lock_guard lock(g_pool_mutex);
+  g_pool.push_back(b);
+}
 
 struct SubHeader {
   u32 size;
@@ -291,23 +347,33 @@ struct SubHeader {
   u32 pad;
 };
 
+// Room for 'need' bytes in the thread's batch: its first buffer, or a larger
+// one for a batch that outgrew it (the buffer keeps the larger size).
 void GrowBatch(Batch &b, u32 need) {
-  u32 cap = b.capacity ? b.capacity : 64 * 1024;
-  while (cap < need)
-    cap *= 2;
-  std::unique_ptr<u8[]> storage(new u8[cap + kAlign]);
-  auto addr = reinterpret_cast<uintptr_t>(storage.get());
-  u8 *data =
-      reinterpret_cast<u8 *>((addr + kAlign - 1) & ~uintptr_t(kAlign - 1));
-  if (b.used)
-    std::memcpy(data, b.data, b.used);
-  b.storage = std::move(storage);
-  b.data = data;
-  b.capacity = cap;
+  if (!b.buffer)
+    b.buffer = TakeBuffer();
+  if (b.buffer->capacity < need) {
+    u32 cap = b.buffer->capacity;
+    while (cap < need)
+      cap *= 2;
+    SizeBuffer(*b.buffer, cap, b.data, b.used);
+  }
+  b.data = b.buffer->data;
+  b.capacity = b.buffer->capacity;
 }
 
-// The ring record a batch travels in: runs its records in order.
-void RunBatch(void * /*closure*/, const u8 *payload, u32 size) {
+// The ring record a batch travels in: the buffer and the bytes used.
+struct BatchRef {
+  Buffer *buffer;
+  u32 used;
+};
+
+// Runs a batch's records in order and hands its buffer back.
+void RunBatch(void *closure, const u8 * /*payload*/, u32 /*size*/) {
+  BatchRef ref;
+  std::memcpy(&ref, closure, sizeof(ref));
+  const u8 *payload = ref.buffer->data;
+  const u32 size = ref.used;
   u32 at = 0;
   while (at < size) {
     SubHeader h;
@@ -318,6 +384,8 @@ void RunBatch(void * /*closure*/, const u8 *payload, u32 size) {
     invoke(closure, closure + h.payload, h.payloadSize);
     at += h.size;
   }
+  ReturnBuffer(ref.buffer);
+  g_outstanding.fetch_sub(size, std::memory_order_seq_cst);
 }
 } // namespace
 
@@ -361,11 +429,38 @@ void Flush(bool kick) {
     }
     return;
   }
+  // The game may not run further ahead of the render thread than the ring's
+  // size in batch bytes (what the ring itself bounded while it held them).
+  if (g_outstanding.load(std::memory_order_seq_cst) + b.used >
+      g_ring.capacity) {
+    g_stat_full.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard lock(g_ring.producer);
+      Notify();
+    }
+    g_ring.waiters.fetch_add(1, std::memory_order_seq_cst);
+    {
+      std::unique_lock lock(g_ring.wake_mutex);
+      while (g_outstanding.load(std::memory_order_seq_cst) != 0 &&
+             g_outstanding.load(std::memory_order_seq_cst) + b.used >
+                 g_ring.capacity &&
+             !g_abandoned.load(std::memory_order_acquire)) {
+        g_ring.drained.wait_for(lock, std::chrono::milliseconds(1));
+      }
+    }
+    g_ring.waiters.fetch_sub(1, std::memory_order_relaxed);
+  }
+  const BatchRef ref{b.buffer, b.used};
+  g_outstanding.fetch_add(b.used, std::memory_order_seq_cst);
   u32 payload_offset = 0;
-  u8 *at = static_cast<u8 *>(Reserve(0, b.used, &RunBatch, payload_offset));
-  std::memcpy(at + payload_offset, b.data, b.used);
+  void *at = Reserve(u32(sizeof(ref)), 0, &RunBatch, payload_offset);
+  std::memcpy(at, &ref, sizeof(ref));
   Commit(kick);
   g_stat_issued.fetch_add(b.records, std::memory_order_relaxed);
+  // The render thread owns that buffer now; the next record takes another.
+  b.buffer = nullptr;
+  b.data = nullptr;
+  b.capacity = 0;
   b.used = 0;
   b.records = 0;
   b.draws = 0;

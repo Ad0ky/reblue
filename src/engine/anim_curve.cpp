@@ -76,6 +76,48 @@ inline void St64(u8 *base, u32 va, u64 x) {
   std::memcpy(base + va, &x, 8);
 }
 
+// Curves with at least this many keys are bisected (below it the scan is as
+// fast).
+constexpr i32 kBisectFrom = 8;
+
+// Whether a curve's key times never decrease, remembered per key array (with
+// its count and its first and last time, in case the memory is reused): one
+// pass of 16-bit compares the first time a curve is seen.
+struct SortedEntry {
+  u32 keys = 0;
+  i32 count = 0;
+  u16 first = 0, last = 0;
+  bool sorted = false;
+};
+// One table for every thread: the game keeps the search's state in one global
+// (kStateVa), so it does not search from two threads at once.
+SortedEntry g_sorted[4096];
+
+inline bool KeysSorted(const u8 *base, u32 keys, i32 count) {
+  SortedEntry &e = g_sorted[((keys >> 2) ^ (keys >> 14)) & 4095];
+  const u16 first = Ld16(base, keys);
+  const u16 last = Ld16(base, keys + u32(count - 1) * 8);
+  if (e.keys == keys && e.count == count && e.first == first &&
+      e.last == last)
+    return e.sorted;
+  bool sorted = true;
+  i16 prev = i16(first);
+  for (i32 k = 1; k < count; ++k) {
+    const i16 t = i16(Ld16(base, keys + u32(k) * 8));
+    if (t < prev) {
+      sorted = false;
+      break;
+    }
+    prev = t;
+  }
+  e = {keys, count, first, last, sorted};
+  return sorted;
+}
+
+// For the start-up line: keys per curve and where the time fell, summed over
+// the calls (wraps; only read while verifying).
+u32 g_stat_keys = 0, g_stat_index = 0;
+
 void Native(PPCContext &ctx, u8 *base) {
   const u32 curve = ctx.r3.u32;
   ctx.r11.s64 = -2105933824; // 0x827A0000
@@ -117,28 +159,63 @@ void Native(PPCContext &ctx, u8 *base) {
     i32 i = 0;
     double f0 = 0.0;
     i16 key_time = 0;
-    bool found = false;
-    for (;;) {
-      key_time = i16(Ld16(base, key));
-      f0 = double(float(double(i64(key_time))));
-      f0 = double(float(-std::fma(f0, f10, -f13)));
-      if (f0 < f12) {
-        where = i != 0 ? 2 : 1;
-        found = true;
-        break;
+    // The scan stops at the first key whose g = float(time - key time * scale)
+    // is under zero or under the epsilon in size: with a zero of 0, an
+    // epsilon and a scale over 0, that is the first key with g < epsilon, and
+    // with key times that never decrease g never increases, so a bisection
+    // finds the same key. Everything the scan leaves depends on that key
+    // alone (past the last key: on the last one).
+    if (count >= kBisectFrom && (zero_bits << 1) == 0 && eps > 0.0 &&
+        f10 > 0.0 && f13 == f13 && KeysSorted(base, key, count)) {
+      const u32 keys = key;
+      const auto g_at = [&](i32 k) {
+        key_time = i16(Ld16(base, keys + u32(k) * 8));
+        const double t = double(float(double(i64(key_time))));
+        return double(float(-std::fma(t, f10, -f13)));
+      };
+      i32 lo = 0, hi = count;
+      while (lo < hi) {
+        const i32 mid = lo + (hi - lo) / 2;
+        if (g_at(mid) < eps)
+          hi = mid;
+        else
+          lo = mid + 1;
       }
-      f0 = std::fabs(f0);
-      if (f0 < eps) {
-        where = 0;
-        found = true;
-        break;
+      i = lo;
+      key = keys + u32(lo) * 8;
+      if (lo < count) {
+        f0 = g_at(lo);
+        if (f0 < f12) {
+          where = lo != 0 ? 2 : 1;
+        } else {
+          f0 = std::fabs(f0);
+          where = 0;
+        }
+      } else {
+        f0 = std::fabs(g_at(count - 1));
       }
-      ++i;
-      key += 8;
-      if (!(i < count))
-        break;
+    } else {
+      for (;;) {
+        key_time = i16(Ld16(base, key));
+        f0 = double(float(double(i64(key_time))));
+        f0 = double(float(-std::fma(f0, f10, -f13)));
+        if (f0 < f12) {
+          where = i != 0 ? 2 : 1;
+          break;
+        }
+        f0 = std::fabs(f0);
+        if (f0 < eps) {
+          where = 0;
+          break;
+        }
+        ++i;
+        key += 8;
+        if (!(i < count))
+          break;
+      }
     }
-    (void)found;
+    g_stat_keys += u32(count);
+    g_stat_index += u32(i);
     ctx.f0.f64 = f0;
     ctx.r9.s64 = i;
     ctx.r8.u64 = key;
@@ -151,7 +228,6 @@ void Native(PPCContext &ctx, u8 *base) {
   St32(base, ctx.r6.u32 + 12, ctx.r11.u32);
 }
 
-bool g_disabled = false;
 u32 g_verified = 0;
 
 bool Same(const PPCContext &a, const PPCContext &b) {
@@ -165,6 +241,59 @@ bool Same(const PPCContext &a, const PPCContext &b) {
   return true;
 }
 
+// The hook itself is the call and one test: the checks (and the 2.8 KB copy
+// of the context they need) are in SearchSlow. Before 2026-11-15 they were
+// here, and the hook's own frame and its start-up guard were ~3% of the Main
+// Thread where the animation limits the frame rate.
+enum : u8 { kStart, kVerify, kOn, kOff };
+u8 g_search_state = kStart;
+
+[[gnu::noinline, gnu::cold]] void SearchSlow(PPCContext &ctx, u8 *base) {
+  if (g_search_state == kStart)
+    g_search_state = REXCVAR_GET(bd_native_anim_curve) ? kVerify : kOff;
+  if (g_search_state == kOff) {
+    REBLUE_HOT_CALL(sub_8272EB40)(ctx, base);
+    return;
+  }
+  if (g_search_state == kOn) {
+    Native(ctx, base);
+    return;
+  }
+  // The original first, on a copy; then the native on the real context.
+  PPCContext ref = ctx;
+  const u32 sp = ctx.r1.u32;
+  REBLUE_HOT_CALL(sub_8272EB40)(ref, base);
+  const u32 ref_ptr = bd::mem::load<u32>(kStateVa);
+  const u32 ref_where = bd::mem::load<u32>(kStateVa + 12);
+  const u64 ref_stack = bd::mem::load<u64>(sp - 16);
+  Native(ctx, base);
+  const u32 ptr = bd::mem::load<u32>(kStateVa);
+  const u32 where = bd::mem::load<u32>(kStateVa + 12);
+  const bool ok = Same(ref, ctx) && ptr == ref_ptr && where == ref_where;
+  if (!ok) {
+    g_search_state = kOff;
+    std::fprintf(stderr,
+                 "[anim-curve] native key search differs from the game's "
+                 "(call %u: key %08X/%08X, result %u/%u): kept off\n",
+                 g_verified, ptr, ref_ptr, where, ref_where);
+    // Leave exactly what the original left.
+    ctx = ref;
+    bd::mem::store<u32>(kStateVa, ref_ptr);
+    bd::mem::store<u32>(kStateVa + 12, ref_where);
+    bd::mem::store<u64>(sp - 16, ref_stack);
+    return;
+  }
+  if (++g_verified == kVerifyCalls) {
+    g_search_state = kOn;
+    std::fprintf(stderr,
+                 "[anim-curve] native key search: %u calls identical to the "
+                 "game's: on (curves of %.1f keys, the time at key %.1f on "
+                 "average; bisected from %d keys)\n",
+                 kVerifyCalls, double(g_stat_keys) / kVerifyCalls,
+                 double(g_stat_index) / kVerifyCalls, kBisectFrom);
+  }
+}
+
 } // namespace
 
 // Listed "hooked" in localized.txt: before that the localized copy's own hook
@@ -173,43 +302,11 @@ bool Same(const PPCContext &a, const PPCContext &b) {
 // copy of sub_8272EED0, with the search inlined, was 8.5% of the Main Thread in
 // the castle street).
 REX_HOOK_RAW(sub_8272EB40) {
-  static const bool on = REXCVAR_GET(bd_native_anim_curve);
-  if (!on || g_disabled) [[unlikely]] {
-    REBLUE_HOT_CALL(sub_8272EB40)(ctx, base);
-    return;
-  }
-  if (g_verified < kVerifyCalls) [[unlikely]] {
-    // The original first, on a copy; then the native on the real context.
-    PPCContext ref = ctx;
-    const u32 sp = ctx.r1.u32;
-    REBLUE_HOT_CALL(sub_8272EB40)(ref, base);
-    const u32 ref_ptr = bd::mem::load<u32>(kStateVa);
-    const u32 ref_where = bd::mem::load<u32>(kStateVa + 12);
-    const u64 ref_stack = bd::mem::load<u64>(sp - 16);
+  if (g_search_state == kOn) [[likely]] {
     Native(ctx, base);
-    const u32 ptr = bd::mem::load<u32>(kStateVa);
-    const u32 where = bd::mem::load<u32>(kStateVa + 12);
-    const bool ok = Same(ref, ctx) && ptr == ref_ptr && where == ref_where;
-    if (!ok) {
-      g_disabled = true;
-      std::fprintf(stderr,
-                   "[anim-curve] native key search differs from the game's "
-                   "(call %u: key %08X/%08X, result %u/%u): kept off\n",
-                   g_verified, ptr, ref_ptr, where, ref_where);
-      // Leave exactly what the original left.
-      ctx = ref;
-      bd::mem::store<u32>(kStateVa, ref_ptr);
-      bd::mem::store<u32>(kStateVa + 12, ref_where);
-      bd::mem::store<u64>(sp - 16, ref_stack);
-      return;
-    }
-    if (++g_verified == kVerifyCalls)
-      std::fprintf(stderr, "[anim-curve] native key search: %u calls "
-                           "identical to the game's: on\n",
-                   kVerifyCalls);
     return;
   }
-  Native(ctx, base);
+  SearchSlow(ctx, base);
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +467,6 @@ void NativeInterp(PPCContext &ctx, u8 *base) {
       ctx.v0.u32[i] = v0_bits;
 }
 
-bool g_interp_disabled = false;
 u32 g_interp_verified = 0;
 
 bool SameInterp(const PPCContext &a, const PPCContext &b) {
@@ -388,36 +484,49 @@ bool SameInterp(const PPCContext &a, const PPCContext &b) {
   return std::memcmp(&a.v0, &b.v0, sizeof(a.v0)) == 0;
 }
 
-} // namespace
+u8 g_interp_state = kStart;
 
-REX_HOOK_RAW(sub_8272EC00) {
-  static const bool on = REXCVAR_GET(bd_native_anim_interp);
-  if (!on || g_interp_disabled) [[unlikely]] {
+[[gnu::noinline, gnu::cold]] void InterpSlow(PPCContext &ctx, u8 *base) {
+  if (g_interp_state == kStart)
+    g_interp_state = REXCVAR_GET(bd_native_anim_interp) ? kVerify : kOff;
+  if (g_interp_state == kOff) {
     REBLUE_HOT_CALL(sub_8272EC00)(ctx, base);
     return;
   }
-  if (g_interp_verified < kVerifyCalls) [[unlikely]] {
-    PPCContext ref = ctx;
-    REBLUE_HOT_CALL(sub_8272EC00)(ref, base);
+  if (g_interp_state == kOn) {
     NativeInterp(ctx, base);
-    // The half float path leaves the rest of v0 from the stack in the
-    // original only before the splat; after it all four lanes are equal.
-    if (!SameInterp(ref, ctx)) {
-      g_interp_disabled = true;
-      std::fprintf(stderr,
-                   "[anim-curve] native interpolation differs from the "
-                   "game's (call %u: f1 %016llX/%016llX): kept off\n",
-                   g_interp_verified,
-                   static_cast<unsigned long long>(ctx.f1.u64),
-                   static_cast<unsigned long long>(ref.f1.u64));
-      ctx = ref;
-      return;
-    }
-    if (++g_interp_verified == kVerifyCalls)
-      std::fprintf(stderr, "[anim-curve] native interpolation: %u calls "
-                           "identical to the game's: on\n",
-                   kVerifyCalls);
     return;
   }
+  PPCContext ref = ctx;
+  REBLUE_HOT_CALL(sub_8272EC00)(ref, base);
   NativeInterp(ctx, base);
+  // The half float path leaves the rest of v0 from the stack in the
+  // original only before the splat; after it all four lanes are equal.
+  if (!SameInterp(ref, ctx)) {
+    g_interp_state = kOff;
+    std::fprintf(stderr,
+                 "[anim-curve] native interpolation differs from the "
+                 "game's (call %u: f1 %016llX/%016llX): kept off\n",
+                 g_interp_verified,
+                 static_cast<unsigned long long>(ctx.f1.u64),
+                 static_cast<unsigned long long>(ref.f1.u64));
+    ctx = ref;
+    return;
+  }
+  if (++g_interp_verified == kVerifyCalls) {
+    g_interp_state = kOn;
+    std::fprintf(stderr, "[anim-curve] native interpolation: %u calls "
+                         "identical to the game's: on\n",
+                 kVerifyCalls);
+  }
+}
+
+} // namespace
+
+REX_HOOK_RAW(sub_8272EC00) {
+  if (g_interp_state == kOn) [[likely]] {
+    NativeInterp(ctx, base);
+    return;
+  }
+  InterpSlow(ctx, base);
 }

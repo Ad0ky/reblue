@@ -171,7 +171,7 @@ sub_821BFA00
 sub_824908B0
 bdMatrixBuildRotationZ
 sub_8268C4D8
-bdSoundCueUpdate
+bdSoundCueUpdate hooked
 sub_8228F6C0
 sub_822BAF58
 Chara__Update

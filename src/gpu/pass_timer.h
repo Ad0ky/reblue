@@ -39,6 +39,14 @@ struct GuestTexture;
 
 namespace pass_timer {
 
+// A draw's render state, for MarkDraw.
+constexpr u32 kDrawAlphaTest = 1;    // the pixel shader may discard
+constexpr u32 kDrawBlend = 2;        // alpha blending on
+constexpr u32 kDrawNoColor = 4;      // no color channel written
+constexpr u32 kDrawNoDepthTest = 8;  // depth test off (or ALWAYS)
+constexpr u32 kDrawNoDepthWrite = 16;
+constexpr u32 kDrawDepthEqual = 32;  // depth function EQUAL
+
 #if defined(__SWITCH__)
 void BeginFrame(plume::RenderDevice *device, plume::RenderCommandList *list,
                 u32 slot);
@@ -48,8 +56,10 @@ void MarkPresent(plume::RenderCommandList *list, u32 slot);
 // Right before a draw is recorded, with the shaders it draws with.
 // vs_bool/ps_bool: the first bool constant word of each stage (BOOL_BIT 0..31
 // and 128..159), counted per shader on the timed frames ([gpu-bools]).
+// state: the kDraw* bits below, for the hidden-draw rows by render state
+// ([gpu-hidden-by]).
 void MarkDraw(plume::RenderCommandList *list, u32 slot, const GuestShader *vs,
-              const GuestShader *ps, u32 vs_bool, u32 ps_bool);
+              const GuestShader *ps, u32 vs_bool, u32 ps_bool, u32 state);
 void EndFrame(plume::RenderCommandList *list, u32 slot);
 // After the slot's fence has signalled.
 void Collect(u32 slot);
@@ -59,7 +69,7 @@ inline void MarkTargets(plume::RenderCommandList *, u32, const GuestTexture *,
                         const GuestTexture *) {}
 inline void MarkPresent(plume::RenderCommandList *, u32) {}
 inline void MarkDraw(plume::RenderCommandList *, u32, const GuestShader *,
-                     const GuestShader *, u32, u32) {}
+                     const GuestShader *, u32, u32, u32) {}
 inline void EndFrame(plume::RenderCommandList *, u32) {}
 inline void Collect(u32) {}
 #endif
