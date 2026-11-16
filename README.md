@@ -82,8 +82,6 @@ Most options are in the game's own **Settings** menu. The rest are in `sdmc:/swi
 | `bd_occlusion_skip` | false | Experimental: objects completely hidden behind others in the last frames are not drawn. Something uncovered very quickly could appear a frame late. |
 | `bd_shadow_cull_unseen` | 0 | Experimental: objects whose shadow cannot fall inside the view are not drawn into the shadow map. 1 on, except in frames with water reflections; 2 on everywhere. |
 
-Don't add `switch_system_core_mixer`: since 1.3.6 it is ignored, because moving a game sound thread to the system core could freeze the console.
-
 The [installation guide](docs/INSTALL-SWITCH.md#settings) explains the release's `reblue.toml`.
 
 ## Reporting a problem

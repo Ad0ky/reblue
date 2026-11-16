@@ -53,6 +53,7 @@
 #include "gpu/occlusion_proxy.h"
 
 REXCVAR_DECLARE(bool, bd_occlusion_skip);
+REXCVAR_DECLARE(bool, bd_frame_profile);
 REXCVAR_DEFINE_INT32(bd_shadow_cull_unseen, 0, "Switch",
                      "Sun shadow casters whose shadow cannot fall inside the "
                      "camera's view are not drawn into the shadow map. 0 off, "
@@ -81,6 +82,10 @@ const Config &Cfg() {
     v.occlusion = REXCVAR_GET(bd_occlusion_skip);
     v.shadow = REXCVAR_GET(bd_shadow_cull_unseen);
     v.any = v.occlusion || v.shadow > 0;
+    // Always, so a run's log says whether the toml's lines were read.
+    BD_INFO("[visibility] bd_occlusion_skip = {}, bd_shadow_cull_unseen = {}, "
+            "bd_frame_profile = {}",
+            v.occlusion, v.shadow, REXCVAR_GET(bd_frame_profile));
     return v;
   }();
   return c;

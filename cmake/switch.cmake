@@ -32,7 +32,7 @@ set(REBLUE_SWITCH_SHADER_CACHE "${REBLUE_SWITCH_HOST_DIR}/shader_cache.cpp" CACH
 
 # NRO metadata shown in the Homebrew Menu.
 set(REBLUE_SWITCH_APP_TITLE "re:Blue" CACHE STRING "NRO title")
-set(REBLUE_SWITCH_APP_AUTHOR "re:Blue contributors" CACHE STRING "NRO author")
+set(REBLUE_SWITCH_APP_AUTHOR "Ad0ky" CACHE STRING "NRO author")
 set(REBLUE_SWITCH_APP_ICON "${CMAKE_CURRENT_SOURCE_DIR}/res/switch/icon.jpg" CACHE FILEPATH
     "256x256 JPEG NRO icon (libnx default when missing)")
 
