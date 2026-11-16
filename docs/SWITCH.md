@@ -927,3 +927,13 @@ runs. bd_shadow_cull_unseen still never agreed: the place it had learned
 (+0x8c) matched an identity matrix (scale 1.0, a menu's) and is not the
 scene's. Now only matrices centered on the camera's eye are searched, and a
 place that gives no 60 agreeing frames in 300 differences is searched again.
+
+Fourth run (9215cd7, castle street): the shadow cull found the scene's matrix
+(view times projection at +0xa0 and +0xe0, transposed) and agreed for up to
+1,141 frames in a row; it left out 40-53 % of the sun shadow casters (15,454
+of 37,315 in 10 s). GPU 34.4-42.0 ms against 44-48 in like windows before;
+the Draw Thread's render 30.5-35.7 ms; the frame rate 22.6-23.4 fps, because
+the Main Thread's update (33-34 ms) now sets the frame. In 237 frames (one
+stretch in the town's first area) the main pass used a matrix up to 0.4 %
+different from the predicted one, found only after the shadow map was drawn:
+every caster now gets 5 % of the view outline's size more room.

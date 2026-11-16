@@ -199,6 +199,7 @@ struct ShadowCull {
   u32 failsSinceFound = 0;
   bool sawWrite = false;   // the camera's view set a matrix, none agreed yet
   float firstWrite[16] = {};
+  float hullMargin = 0.0f;
   float lightScale = 1.0f; // world length to light-plane length, at most
   float light[16] = {};
   float hull[16][2] = {};
@@ -709,6 +710,21 @@ void BuildHull(ShadowCull &sh) {
   }
   sh.hullCount = k - 1;
   sh.hullReady = sh.hullCount >= 3;
+  // The main pass can use a slightly different matrix than the one predicted
+  // here (the game moves the camera between the two passes: 9215cd7's run,
+  // differences of up to 0.4 % of the matrix in 237 frames, found only after
+  // the shadow map was drawn): every caster gets 5 % of the outline's size
+  // more room.
+  sh.hullMargin = 0.0f;
+  for (int i = 0; i < sh.hullCount; ++i)
+    for (int j = i + 1; j < sh.hullCount; ++j) {
+      const float dx = sh.hull[i][0] - sh.hull[j][0];
+      const float dy = sh.hull[i][1] - sh.hull[j][1];
+      sh.hullMargin = std::max(sh.hullMargin, std::sqrt(dx * dx + dy * dy));
+    }
+  sh.hullMargin *= 0.05f;
+  if (!std::isfinite(sh.hullMargin))
+    sh.hullReady = false;
 }
 
 // Distance from p to the hull, 0 inside.
@@ -895,7 +911,8 @@ bool ShadowCasterUnseen(const PPCContext &ctx, double world_radius,
            center[2] * sh.light[8 + j] + sh.light[12 + j];
   // The shadow filter reads a few texels around a point; 5 % for rounding.
   const float reach =
-      float((world_radius * 1.05 + 6.0 * texel) * double(sh.lightScale));
+      float((world_radius * 1.05 + 6.0 * texel) * double(sh.lightScale)) +
+      sh.hullMargin;
   if (!(HullDistance(sh, p) > reach))
     return false;
   ++sh.culled;
