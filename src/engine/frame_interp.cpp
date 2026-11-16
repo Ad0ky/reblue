@@ -50,6 +50,7 @@
 #include "engine/ply_task.h"
 #include "engine/settings.h"
 #include "engine/state_layout.h"
+#include "engine/visibility.h"
 #include "engine/virtual_buttons.h"
 #include "gpu/gpu.h"
 #include "core/logging.h"
@@ -2982,6 +2983,8 @@ bool SkipSmallReflectionObject(const PPCContext &ctx) {
   static const double minPixels = REXCVAR_GET(bd_reflection_min_pixels);
   const u32 height = bd::engine::ReflectionPassHeight();
   float eye[3];
+  if (height)
+    bd::engine::vis::NoteReflectionDraw();
   if (!height || minPixels <= 0.0 || !bd::engine::ReflectionPassEye(eye))
     return false;
   const auto *radius = bd::mem::try_at<be_f32>(ctx.r3.u32 + 32);
@@ -3027,6 +3030,8 @@ bool SkipSmallShadowCaster(const PPCContext &ctx) {
     skip = px >= 0.0 && px < minPixels;
     st.far += skip;
   }
+  if (!skip)
+    skip = bd::engine::vis::ShadowCasterUnseen(ctx, worldRadius, texel);
   if ((st.seen & 1023) == 0) {
     const auto now = std::chrono::steady_clock::now();
     if (now - st.last > std::chrono::seconds(10)) {
@@ -3049,7 +3054,8 @@ bool SkipSmallShadowCaster(const PPCContext &ctx) {
 REBLUE_HOT_DECLARE(bdSceneNodeDrawSingle)
 REX_HOOK_RAW(bdSceneNodeDrawSingle) {
   BD_CPU_ZONE("bdSceneNodeDrawSingle");
-  if (SkipSmallShadowCaster(ctx) || SkipSmallReflectionObject(ctx))
+  if (SkipSmallShadowCaster(ctx) || SkipSmallReflectionObject(ctx) ||
+      bd::engine::vis::NodeHidden(ctx))
     return;
   NodeDrawScope scope(ctx.r4.u32);
   REBLUE_HOT_CALL(bdSceneNodeDrawSingle)(ctx, base);
@@ -3100,8 +3106,10 @@ void ServeShaderEye() {
 REX_EXTERN(__imp__bdRenderViewSubmit);
 REX_HOOK_RAW(bdRenderViewSubmit) {
   t_renderViewObj = bd::mem::try_load<u32>(ctx.r3.u32 + kRenderViewObj);
+  bd::engine::vis::SetRenderView(t_renderViewObj);
   __imp__bdRenderViewSubmit(ctx, base);
   t_renderViewObj = 0;
+  bd::engine::vis::SetRenderView(0);
 }
 
 void bdDofFocusLerpHook(PPCRegister &r11) {
@@ -3517,9 +3525,13 @@ REX_HOOK_RAW(bdCameraRender) {
       p.lastRendered[vo] = p.renderIndex.load(std::memory_order_relaxed);
     }
   }
-  REBLUE_HOT_CALL(bdCameraRender)(ctx, base);
   if (outer)
+    bd::engine::vis::ObjectBegin(vo);
+  REBLUE_HOT_CALL(bdCameraRender)(ctx, base);
+  if (outer) {
+    bd::engine::vis::ObjectEnd();
     t_inCameraRender = false;
+  }
 }
 
 REX_EXTERN(__imp__bdFrameSubmitAndDebugHUD);

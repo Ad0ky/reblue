@@ -28,6 +28,7 @@
 #include "src/gpu/shaders/hlsl/gamma_correction_ps.hlsl.dxil.h"
 #include "src/gpu/shaders/hlsl/fsr_easu_ps.hlsl.dxil.h"
 #include "src/gpu/shaders/hlsl/pfx_occlusion_count_ps.hlsl.dxil.h"
+#include "src/gpu/shaders/hlsl/occl_proxy_ps.hlsl.dxil.h"
 #include "src/gpu/shaders/hlsl/resolve_msaa_color_2x.hlsl.dxil.h"
 #include "src/gpu/shaders/hlsl/resolve_msaa_color_4x.hlsl.dxil.h"
 #include "src/gpu/shaders/hlsl/resolve_msaa_color_8x.hlsl.dxil.h"
@@ -41,6 +42,7 @@
 #include "src/gpu/shaders/hlsl/gamma_correction_ps.hlsl.spirv.h"
 #include "src/gpu/shaders/hlsl/fsr_easu_ps.hlsl.spirv.h"
 #include "src/gpu/shaders/hlsl/pfx_occlusion_count_ps.hlsl.spirv.h"
+#include "src/gpu/shaders/hlsl/occl_proxy_ps.hlsl.spirv.h"
 #include "src/gpu/shaders/hlsl/resolve_msaa_color_2x.hlsl.spirv.h"
 #include "src/gpu/shaders/hlsl/resolve_msaa_color_4x.hlsl.spirv.h"
 #include "src/gpu/shaders/hlsl/resolve_msaa_color_8x.hlsl.spirv.h"
@@ -250,6 +252,8 @@ bool BuildCopyPipeline(VideoState &s) {
   s.copy_depth_ps = REBLUE_CREATE_HOST_SHADER(s.device, copy_depth_ps);
   s.gamma_correction_ps = REBLUE_CREATE_HOST_SHADER(s.device, gamma_correction_ps);
   s.occlusion_count_ps = REBLUE_CREATE_HOST_SHADER(s.device, pfx_occlusion_count_ps);
+  // gpu/occlusion_proxy.cpp (bd_occlusion_skip); without it that stays off.
+  s.occl_proxy_ps = REBLUE_CREATE_HOST_SHADER(s.device, occl_proxy_ps);
   if (!s.copy_vs || !s.copy_color_ps || !s.copy_depth_ps ||
       !s.gamma_correction_ps || !s.occlusion_count_ps) {
     BD_ERROR("Plume createShader for copy helpers failed");

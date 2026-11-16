@@ -849,3 +849,40 @@ ends at sub_8246B5A8 (both threads call it right after their wait, now
 called nearly every draw "blended" (the game leaves the switch on with
 ONE/ZERO) and hid the alpha test behind it: the rows now give the alpha test,
 the blend factors when they are not ONE/ZERO, and the stencil test.
+
+## Leaving out what nobody sees (2026-11-16, both off by default)
+
+The castle street's runs with the fixed labels (a48b93b): every main-pass draw
+blends (SRC_ALPHA / INV_SRC_ALPHA, the switch on for nearly all), so neither
+a depth pre-pass nor a front-to-back order can be exact; the buildings
+without alpha test shade 630-760 Kpx on a 514 Kpx screen (their order is
+already good), the excess is 15-33 large alpha-tested draws (0.8-1.7 Mpx) and
+the foliage (290-615 Kpx). [frame-phases]: Main Thread update 32-34 ms, lists
+and submit 4-9; Draw Thread render 35-45 ms; 0-3 of ~100 posed objects not
+rendered. What is left that keeps the picture: drawing less.
+
+- `bd_occlusion_skip = true` (engine/visibility.cpp, gpu/occlusion_proxy.cpp).
+  For each object of a view, when the view has drawn everything, a rectangle
+  over its bounds at the depth of their nearest point is drawn against the
+  depth buffer it was drawn into (nothing written: blend ZERO/ONE, early depth
+  test forced) and its fragments are counted. After two answers in a row of
+  "none passed", the newest at most 3 frames old, and the camera turned less
+  than 3 degrees and moved less than the object's radius since, the object's
+  nodes inside the tested bounds (grown by half) are not drawn. A blended draw
+  that produces no fragment changes nothing, so a correct answer leaves the
+  picture as it was; the risk is only an object uncovered faster than the
+  margins (it would appear a frame or two late). Every object is tested every
+  frame, and shadow passes are never touched. The first test of each frame is
+  repeated without the depth test: if that counts no fragment the counter does
+  not see the test and the feature turns itself off. Logs: `[occlusion]`
+  (tests, hidden, not run) and `[occlusion-skip]` (objects and nodes left out).
+- `bd_shadow_cull_unseen = 1` (engine/visibility.cpp). A sun shadow falls
+  along the light, so a caster whose sphere (plus the shadow filter's reach)
+  lies outside the outline of the camera's view volume on the plane across the
+  light shadows nothing in view. The view volume is this frame's: predicted
+  from the camera object the shadow pass gets, the matrix's place in it found
+  by search, and the test only runs after 60 frames in which the prediction
+  matched the matrix the main pass really used (it stops at the first
+  difference). The sun's matrix must be affine (else nothing is culled). 1
+  leaves frames with a plane reflection alone, 2 culls there too. Log:
+  `[shadow-cull]`.

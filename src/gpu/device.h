@@ -378,6 +378,7 @@ struct VideoState {
 
   // Per slot, so a pipelined frame cannot clobber an in-flight copy.
   std::unique_ptr<plume::RenderShader> occlusion_count_ps;
+  std::unique_ptr<plume::RenderShader> occl_proxy_ps;
   // Vulkan stand-in for the D3D12 root UAV (main layout set 4). Unconditional
   // so VideoState has one layout for both backends.
   std::unique_ptr<plume::RenderDescriptorSet>

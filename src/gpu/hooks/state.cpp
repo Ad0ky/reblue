@@ -18,6 +18,7 @@
 
 #include "core/logging.h"
 #include "cpu/hot_calls.h"
+#include "engine/visibility.h"
 #include "gpu/constant_buffers.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
@@ -285,10 +286,14 @@ void D3DDevice_SetIndices_hook(u32 /*device*/, u32 indices_guest) {
 #define REBLUE_FLOAT_CONSTANT_HOOK(fn, bank, mark)                             \
   REBLUE_HOT_DECLARE(fn)                                                       \
   REX_HOOK_RAW(fn) {                                                           \
-    const u32 device = ctx.r3.u32;                                             \
+    const u32 device = ctx.r3.u32, data = ctx.r5.u32;                          \
     const u32 start = ctx.r4.u32, count = ctx.r6.u32;                          \
     REBLUE_HOT_CALL(fn)(ctx, base);                                            \
     bd::gpu::ConstantsWritten(bank, device, start, count);                     \
+    /* g_mViewProj, for engine/visibility.cpp */                               \
+    if (bank == bd::gpu::kVertexBank && start <= 32 && start + count >= 36 &&  \
+        bd::engine::vis::Active())                                             \
+      bd::engine::vis::NoteViewProj(data + (32 - start) * 16);                 \
     mark;                                                                      \
   }
 #else

@@ -20,6 +20,7 @@
 #include "core/memory_helpers.h"
 #include "core/profiling.h"
 #include "engine/shadow_cache.h"
+#include "engine/visibility.h"
 
 REXCVAR_DEFINE_INT32(bd_shadow_update_interval, 1, "Graphics",
                      "The sun shadow map is drawn every this many frames and "
@@ -178,6 +179,7 @@ REX_HOOK_RAW(sub_82187168) {
     std::copy(inputs, inputs + 3, g_eye);
     g_hasEye = true;
   }
+  bd::engine::vis::ShadowPassOpen(camera);
   g_reusing = !DrawThisFrame(camera, interval);
   __imp__sub_82187168(ctx, base);
 }

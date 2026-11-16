@@ -24,6 +24,7 @@
 #include "core/memory_helpers.h"
 #include "engine/engine.h"
 #include "engine/frame_interp.h"
+#include "engine/visibility.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
 #include "gpu/host_resource_heap.h"
@@ -223,6 +224,7 @@ REX_HOOK(D3DQuery_GetData, D3DQuery_GetData_hook);
 extern "C" REX_FUNC(D3DDevice_ReleaseThreadOwnership) {
   (void)base;
   bd::engine::FrameProfileRenderEnd();
+  bd::engine::vis::RenderFrameEnd();
   ctx.r3.u64 = 0;
 }
 

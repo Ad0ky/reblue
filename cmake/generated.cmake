@@ -40,6 +40,7 @@ foreach(shader IN ITEMS copy_vs bd_2d_blit_vs imgui_vs)
 endforeach()
 foreach(shader IN ITEMS
         copy_color_ps copy_depth_ps gamma_correction_ps fsr_easu_ps pfx_occlusion_count_ps
+        occl_proxy_ps
         bd_2d_blit_ps imgui_ps
         resolve_msaa_color_2x resolve_msaa_color_4x resolve_msaa_color_8x
         resolve_msaa_depth_2x resolve_msaa_depth_4x resolve_msaa_depth_8x)

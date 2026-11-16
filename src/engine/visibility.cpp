@@ -1,0 +1,812 @@
+/**
+ * @file    engine/visibility.cpp
+ * @brief   See visibility.h.
+ *
+ * Both features come from the castle town's main street (2026-11-15, 1.3.6):
+ * ~4,300 draws a frame, the Draw Thread's render 35-45 ms and the GPU
+ * 46-49 ms. 61-68 % of the characters' ~1,500 main-pass draws shade no pixel
+ * (hidden behind buildings and each other), and the sun shadow pass is another
+ * 550-1,650 draws.
+ *
+ * bd_occlusion_skip. Per object (bdCameraRender) and view: when the view has
+ * drawn everything (bdRenderViewSubmit returns), a rectangle around the
+ * object's bounds, at the depth of their nearest point, is tested against the
+ * depth buffer (gpu/occlusion_proxy.cpp). When the last two answers were "no fragment
+ * passed", the newest is at most 3 frames old, and since that test the camera
+ * moved and turned less than the margins the rectangle was built with, the
+ * object's nodes that still lie inside the tested bounds are not drawn. The
+ * bounds are tested every frame, hidden or not, so an object comes back as
+ * soon as an answer says so. What the margins do not cover: something close to
+ * the camera uncovering an object faster than they allow (the object then
+ * appears one or two frames late). Shadow passes are never touched.
+ *
+ * bd_shadow_cull_unseen. A sun shadow caster's shadow lies along the light's
+ * direction from the caster, so on the plane across the light it can only
+ * matter inside the outline of the camera's view volume. The caster's sphere
+ * (grown by the shadow filter's reach) is tested against that outline: no
+ * depth along the light is used, so it holds whichever way the light points.
+ * The view volume has to be this frame's, before the main pass sets its
+ * matrices: it is predicted from the camera object the shadow pass is given
+ * (the place of the view-projection in it is found by search and then checked
+ * every frame against the matrix the main pass really uses; the test only
+ * runs after 60 frames of agreement and stops at the first difference).
+ * Value 1 leaves frames with a plane reflection alone (a reflection can show
+ * ground outside the view); 2 culls there too.
+ *
+ * @license BSD 3-Clause License
+ *          See LICENSE file in the project root for full license text.
+ */
+#include "engine/visibility.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+#include <rex/cvar.h>
+
+#include "core/logging.h"
+#include "core/memory_helpers.h"
+#include "engine/state_layout.h"
+#include "gpu/occlusion_proxy.h"
+
+REXCVAR_DECLARE(bool, bd_occlusion_skip);
+REXCVAR_DEFINE_INT32(bd_shadow_cull_unseen, 0, "Switch",
+                     "Sun shadow casters whose shadow cannot fall inside the "
+                     "camera's view are not drawn into the shadow map. 0 off, "
+                     "1 on except in frames with a plane reflection, 2 on "
+                     "there too (a reflection could then miss the shadow of "
+                     "something outside the view). Read at start.");
+
+namespace bd::engine::vis {
+namespace {
+
+using rex::be_f32;
+using rex::be_u32;
+
+constexpr u32 kViewEye = 288;    // the view object's eye, its target at +300
+constexpr u32 kViewTarget = 300;
+constexpr u32 kViewSearchBytes = 0x300;
+
+struct Config {
+  bool occlusion = false;
+  int shadow = 0;
+  bool any = false;
+};
+const Config &Cfg() {
+  static const Config c = [] {
+    Config v;
+    v.occlusion = REXCVAR_GET(bd_occlusion_skip);
+    v.shadow = REXCVAR_GET(bd_shadow_cull_unseen);
+    v.any = v.occlusion || v.shadow > 0;
+    return v;
+  }();
+  return c;
+}
+
+void Read(const be_f32 *p, float *out, int n) {
+  for (int i = 0; i < n; ++i)
+    out[i] = float(p[i]);
+}
+
+bool SameWords(u32 a, u32 b, int n) {
+  auto *pa = bd::mem::try_at<be_u32>(a);
+  auto *pb = bd::mem::try_at<be_u32>(b);
+  if (!pa || !pb)
+    return false;
+  for (int i = 0; i < n; ++i)
+    if (u32(pa[i]) != u32(pb[i]))
+      return false;
+  return true;
+}
+bool InSunPass() {
+  return SameWords(bd::engine::addr::kRenderView,
+                   bd::engine::addr::kShadowLightView, 16);
+}
+bool InShadowPass() {
+  return InSunPass() || SameWords(bd::engine::addr::kRenderView,
+                                  bd::engine::addr::kCubeShadowLightView, 16);
+}
+
+// A node's bounding sphere in the world, as bdSceneNodeCullTraverse moves it.
+bool NodeSphere(const PPCContext &ctx, float center[3], float &radius) {
+  const auto *m = bd::mem::try_at<be_f32>(ctx.r5.u32);
+  const auto *c = bd::mem::try_at<be_f32>(ctx.r3.u32 + 20);
+  const auto *r = bd::mem::try_at<be_f32>(ctx.r3.u32 + 32);
+  const auto *scale = bd::mem::try_at<be_f32>(ctx.r6.u32 + 44);
+  if (!m || !c || !r || !scale)
+    return false;
+  const float cx = c[0], cy = c[1], cz = c[2];
+  for (int i = 0; i < 3; ++i)
+    center[i] = cx * float(m[i]) + cy * float(m[4 + i]) + cz * float(m[8 + i]) +
+                float(m[12 + i]);
+  radius = float(*r) * float(*scale);
+  return std::isfinite(center[0] + center[1] + center[2] + radius) &&
+         radius > 0.0f;
+}
+
+// ---- the Draw Thread's state (one thread: no locks) ----
+
+struct ViewProj {
+  float c[16] = {}; // registers 32..35: clip = (dot(p, c0), .. dot(p, c3))
+  u32 view = 0;
+  u32 frame = ~0u;
+};
+
+struct Test { // one submitted rectangle
+  u32 token = ~0u;
+  float eye[3] = {}, dir[3] = {};
+  float center[3] = {};
+  float inside = 0.0f;   // nodes within this of 'center' are covered
+  float eyeSlack = 0.0f; // and the eye may have moved this far
+};
+struct Object {
+  Test tests[4];
+  u32 next = 0;
+  u32 lastToken = ~0u; // the newest answer counted in 'zeros'
+  u32 zeros = 0;       // answers in a row with no fragment
+  u32 lastSeen = 0;
+};
+
+struct Scope {
+  bool active = false, testable = false;
+  u64 key = 0;
+  Object *object = nullptr;
+  const Test *hidden = nullptr; // nodes inside it are left out
+  float eye[3] = {}, dir[3] = {};
+  struct Node {
+    float c[3], r;
+  };
+  std::vector<Node> nodes;
+};
+
+struct OcclusionStats {
+  u64 objects = 0, tested = 0, hiddenObjects = 0, nodes = 0, skipped = 0;
+  u64 noViewProj = 0, nearEye = 0;
+};
+
+struct ShadowCull {
+  // The view-projection inside the view object: found by search.
+  int mode = 0; // 0 unknown, 1 one matrix, 2 view then projection
+  u32 offA = 0, offB = 0;
+  bool transposed = false, swapped = false;
+  u32 searches = 0, nextSearchFrame = 0;
+  u32 agree = 0; // frames in a row the prediction matched
+  bool logged = false;
+  // This frame.
+  u32 camera = 0;
+  u32 frame = ~0u;
+  bool predicted = false, verified = false;
+  float prediction[16] = {};
+  bool hullTried = false, hullReady = false;
+  bool lightRejected = false;
+  float lightScale = 1.0f; // world length to light-plane length, at most
+  float light[16] = {};
+  float hull[16][2] = {};
+  int hullCount = 0;
+  u32 reflectionFrame = ~0u - 8;
+  u64 seen = 0, culled = 0, failures = 0;
+};
+
+// A test waiting for its view to finish: the occluders drawn after the object
+// (buildings after characters) have to be in the depth buffer first.
+struct Pending {
+  u64 key;
+  float x0, y0, x1, y1, z;
+  bool nearIsLess;
+};
+
+struct State {
+  std::vector<Pending> pending;
+  u32 frame = 0;
+  u32 view = 0;
+  ViewProj vp;
+  Scope scope;
+  std::unordered_map<u64, Object> objects;
+  OcclusionStats stats;
+  ShadowCull shadow;
+  std::chrono::steady_clock::time_point lastLog{};
+};
+State g;
+
+constexpr float kTurnCos = 0.99863f;  // 3 degrees
+constexpr float kTurnTan = 0.05241f;
+constexpr float kNodeSlack = 0.5f;    // of the object's radius
+constexpr float kEyeSlack = 1.0f;
+constexpr u32 kMaxAge = 3;            // frames an answer stays usable
+constexpr u32 kZerosNeeded = 2;
+
+bool ViewPose(u32 view, float eye[3], float dir[3]) {
+  const auto *e = bd::mem::try_at<be_f32>(view + kViewEye);
+  const auto *t = bd::mem::try_at<be_f32>(view + kViewTarget);
+  if (!e || !t)
+    return false;
+  float len = 0.0f;
+  for (int i = 0; i < 3; ++i) {
+    eye[i] = float(e[i]);
+    dir[i] = float(t[i]) - eye[i];
+    len += dir[i] * dir[i];
+  }
+  len = std::sqrt(len);
+  if (!(len > 1e-6f) || !std::isfinite(len))
+    return false;
+  for (int i = 0; i < 3; ++i)
+    dir[i] /= len;
+  return true;
+}
+
+float Dist(const float a[3], const float b[3]) {
+  const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+  return std::sqrt(x * x + y * y + z * z);
+}
+
+// The newest answer for the object, and whether it lets its nodes be left out.
+const Test *Decide(Scope &sc) {
+  Object &o = *sc.object;
+  bd::gpu::occlusion_proxy::Result r;
+  if (!bd::gpu::occlusion_proxy::Latest(sc.key, r))
+    return nullptr;
+  if (r.token != o.lastToken) {
+    // Tokens are frames: a gap means a frame went untested.
+    const bool next = o.lastToken != ~0u && r.token - o.lastToken <= 2;
+    o.zeros = r.samples == 0 ? (next ? o.zeros + 1 : 1) : 0;
+    o.lastToken = r.token;
+  }
+  if (r.samples != 0 || o.zeros < kZerosNeeded || g.frame - r.token > kMaxAge)
+    return nullptr;
+  for (const Test &t : o.tests) {
+    if (t.token != r.token)
+      continue;
+    float dot = 0.0f;
+    for (int i = 0; i < 3; ++i)
+      dot += t.dir[i] * sc.dir[i];
+    if (dot < kTurnCos || Dist(t.eye, sc.eye) > t.eyeSlack)
+      return nullptr;
+    return &t;
+  }
+  return nullptr;
+}
+
+void SubmitTest(Scope &sc) {
+  OcclusionStats &st = g.stats;
+  if (sc.nodes.empty())
+    return;
+  if (g.vp.view != g.view || g.vp.frame != g.frame) {
+    ++st.noViewProj;
+    return;
+  }
+  // The nodes' bounding sphere: the middle of their box, the farthest reach.
+  float lo[3], hi[3];
+  for (int i = 0; i < 3; ++i) {
+    lo[i] = 1e30f;
+    hi[i] = -1e30f;
+  }
+  for (const auto &n : sc.nodes)
+    for (int i = 0; i < 3; ++i) {
+      lo[i] = std::min(lo[i], n.c[i] - n.r);
+      hi[i] = std::max(hi[i], n.c[i] + n.r);
+    }
+  float center[3];
+  for (int i = 0; i < 3; ++i)
+    center[i] = 0.5f * (lo[i] + hi[i]);
+  float radius = 0.0f;
+  for (const auto &n : sc.nodes)
+    radius = std::max(radius, Dist(n.c, center) + n.r);
+
+  const float inside = radius * (1.0f + kNodeSlack);
+  const float eyeSlack = radius * kEyeSlack;
+  const float tested = inside + eyeSlack;
+  const float *c = g.vp.c;
+  const auto row = [&](int i) {
+    return center[0] * c[4 * i] + center[1] * c[4 * i + 1] +
+           center[2] * c[4 * i + 2] + c[4 * i + 3];
+  };
+  const auto len = [&](int i) {
+    return std::sqrt(c[4 * i] * c[4 * i] + c[4 * i + 1] * c[4 * i + 1] +
+                     c[4 * i + 2] * c[4 * i + 2]);
+  };
+  const float nw = len(3);
+  const float w = row(3);
+  const float wNear = w - tested * nw, wFar = w + tested * nw;
+  // The eye inside or next to the bounds: no test, the object is drawn.
+  if (!(nw > 1e-6f) || !(wNear > 0.05f * tested * nw) || !std::isfinite(wFar)) {
+    ++st.nearEye;
+    return;
+  }
+  float ndc[4]; // x0 y0 x1 y1
+  for (int axis = 0; axis < 2; ++axis) {
+    const float v = row(axis), reach = tested * len(axis);
+    const float lo_n = v - reach, hi_n = v + reach;
+    // The turn margin, larger toward the screen's edge (2.5: sec^2 of ~50 deg).
+    const float turn = 2.5f * kTurnTan * len(axis) / nw;
+    ndc[axis] = (lo_n < 0.0f ? lo_n / wNear : lo_n / wFar) - turn;
+    ndc[2 + axis] = (hi_n > 0.0f ? hi_n / wNear : hi_n / wFar) + turn;
+  }
+  // Depth along the view: z_clip = a * w + b, so z_ndc = a + b / w.
+  const float a =
+      (c[8] * c[12] + c[9] * c[13] + c[10] * c[14]) / (nw * nw);
+  const float b = c[11] - a * c[15];
+  if (!(std::fabs(b) > 1e-9f) || !std::isfinite(a + b))
+    return;
+  const float z = a + b / wNear;
+
+  Test &t = sc.object->tests[sc.object->next++ & 3];
+  t.token = g.frame;
+  std::copy(sc.eye, sc.eye + 3, t.eye);
+  std::copy(sc.dir, sc.dir + 3, t.dir);
+  std::copy(center, center + 3, t.center);
+  t.inside = inside;
+  t.eyeSlack = eyeSlack;
+  ++st.tested;
+  g.pending.push_back({sc.key, ndc[0], ndc[1], ndc[2], ndc[3], z, b < 0.0f});
+}
+
+// At the end of a view: its tests, against everything it drew.
+void FlushPending() {
+  for (const Pending &p : g.pending)
+    bd::gpu::occlusion_proxy::Submit(p.key, g.frame, p.x0, p.y0, p.x1, p.y1,
+                                     p.z, p.nearIsLess);
+  g.pending.clear();
+}
+
+// ---- shadow casters ----
+
+bool Invert4(const double m[16], double inv[16]) {
+  double a[4][8];
+  for (int r = 0; r < 4; ++r)
+    for (int col = 0; col < 8; ++col)
+      a[r][col] = col < 4 ? m[4 * r + col] : (col - 4 == r ? 1.0 : 0.0);
+  for (int col = 0; col < 4; ++col) {
+    int best = col;
+    for (int r = col + 1; r < 4; ++r)
+      if (std::fabs(a[r][col]) > std::fabs(a[best][col]))
+        best = r;
+    if (!(std::fabs(a[best][col]) > 1e-20))
+      return false;
+    std::swap_ranges(a[col], a[col] + 8, a[best]);
+    const double d = a[col][col];
+    for (int k = 0; k < 8; ++k)
+      a[col][k] /= d;
+    for (int r = 0; r < 4; ++r) {
+      if (r == col)
+        continue;
+      const double f = a[r][col];
+      for (int k = 0; k < 8; ++k)
+        a[r][k] -= f * a[col][k];
+    }
+  }
+  for (int r = 0; r < 4; ++r)
+    for (int col = 0; col < 4; ++col)
+      inv[4 * r + col] = a[r][4 + col];
+  return true;
+}
+
+bool Close(const float *a, const float *b, float tolerance) {
+  float scale = 0.0f, diff = 0.0f;
+  for (int i = 0; i < 16; ++i) {
+    scale = std::max(scale, std::fabs(b[i]));
+    diff = std::max(diff, std::fabs(a[i] - b[i]));
+  }
+  return std::isfinite(diff) && scale > 0.0f && diff <= tolerance * scale;
+}
+
+void Transpose(const float *m, float *out) {
+  for (int r = 0; r < 4; ++r)
+    for (int col = 0; col < 4; ++col)
+      out[4 * col + r] = m[4 * r + col];
+}
+void Mul(const float *x, const float *y, float *out) {
+  for (int r = 0; r < 4; ++r)
+    for (int col = 0; col < 4; ++col) {
+      float s = 0.0f;
+      for (int k = 0; k < 4; ++k)
+        s += x[4 * r + k] * y[4 * k + col];
+      out[4 * r + col] = s;
+    }
+}
+
+// Registers 32..35 as the view object would give them, by the found layout.
+bool Predict(const ShadowCull &sh, u32 view, float out[16]) {
+  const auto *words = bd::mem::try_at<be_f32>(view);
+  if (!words || !sh.mode)
+    return false;
+  float x[16], y[16], m[16];
+  Read(words + sh.offA / 4, x, 16);
+  if (sh.mode == 1) {
+    std::copy(x, x + 16, m);
+  } else {
+    Read(words + sh.offB / 4, y, 16);
+    if (sh.swapped)
+      Mul(y, x, m);
+    else
+      Mul(x, y, m);
+  }
+  if (sh.transposed)
+    Transpose(m, out);
+  else
+    std::copy(m, m + 16, out);
+  return true;
+}
+
+// Where in the view object the matrix behind registers 32..35 is.
+void Search(ShadowCull &sh, u32 view, const float actual[16]) {
+  const auto *words = bd::mem::try_at<be_f32>(view);
+  if (!words)
+    return;
+  const int count = int(kViewSearchBytes / 4);
+  std::vector<float> f(count);
+  Read(words, f.data(), count);
+  float actualT[16];
+  Transpose(actual, actualT);
+  for (int a = 0; a + 16 <= count; ++a) {
+    for (int t = 0; t < 2; ++t)
+      if (Close(&f[a], t ? actualT : actual, 1e-6f)) {
+        sh.mode = 1;
+        sh.offA = u32(a) * 4;
+        sh.transposed = t != 0;
+        return;
+      }
+  }
+  // Two matrices whose product it is: only blocks that look like a matrix
+  // (finite, not all zero, a 0 or 1 somewhere in the last column or row).
+  std::vector<int> blocks;
+  for (int a = 0; a + 16 <= count; ++a) {
+    bool ok = true, any = false;
+    for (int i = 0; i < 16 && ok; ++i) {
+      ok = std::isfinite(f[a + i]) && std::fabs(f[a + i]) < 1e7f;
+      any = any || f[a + i] != 0.0f;
+    }
+    if (ok && any && (f[a + 15] == 1.0f || f[a + 15] == 0.0f))
+      blocks.push_back(a);
+  }
+  float m[16];
+  for (int a : blocks)
+    for (int b : blocks) {
+      if (a == b)
+        continue;
+      Mul(&f[a], &f[b], m);
+      for (int t = 0; t < 2; ++t)
+        if (Close(m, t ? actualT : actual, 1e-4f)) {
+          sh.mode = 2;
+          sh.offA = u32(a) * 4;
+          sh.offB = u32(b) * 4;
+          sh.swapped = false;
+          sh.transposed = t != 0;
+          return;
+        }
+    }
+}
+
+// The main pass has set its matrix: is it what the shadow pass predicted?
+void VerifyPrediction(const float actual[16]) {
+  ShadowCull &sh = g.shadow;
+  if (sh.frame != g.frame || sh.verified || g.view != sh.camera || !sh.camera)
+    return;
+  sh.verified = true;
+  if (!sh.mode) {
+    if (g.frame >= sh.nextSearchFrame && sh.searches < 20) {
+      ++sh.searches;
+      sh.nextSearchFrame = g.frame + 120;
+      Search(sh, sh.camera, actual);
+      if (sh.mode)
+        BD_INFO("[shadow-cull] the view's matrix is in the view object at "
+                "+{:#x}{} ({}{}): checking it for 60 frames",
+                sh.offA, sh.mode == 2 ? fmt::format(" and +{:#x}", sh.offB) : "",
+                sh.mode == 2 ? "view times projection" : "one matrix",
+                sh.transposed ? ", transposed" : "");
+      else if (sh.searches == 20)
+        BD_INFO("[shadow-cull] the view's matrix was not found in the view "
+                "object: bd_shadow_cull_unseen does nothing");
+    }
+    return;
+  }
+  if (sh.predicted && Close(sh.prediction, actual, 2e-4f)) {
+    if (++sh.agree == 60 && !sh.logged) {
+      sh.logged = true;
+      BD_INFO("[shadow-cull] 60 frames of agreement: on");
+    }
+  } else {
+    if (sh.agree >= 60 || sh.failures < 4)
+      BD_INFO("[shadow-cull] the predicted view matrix differed from the main "
+              "pass's after {} frames of agreement: off until 60 agree again",
+              sh.agree);
+    ++sh.failures;
+    sh.agree = 0;
+    sh.logged = false;
+  }
+}
+
+float Cross(const float o[2], const float a[2], const float b[2]) {
+  return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+}
+
+// The outline of the predicted view volume on the plane across the light.
+void BuildHull(ShadowCull &sh) {
+  sh.hullTried = true;
+  sh.hullReady = false;
+  if (!sh.predicted || sh.agree < 60 || !InSunPass())
+    return;
+  const auto *lv = bd::mem::try_at<be_f32>(bd::engine::addr::kRenderView);
+  if (!lv)
+    return;
+  Read(lv, sh.light, 16);
+  // The light's matrix has to be affine with row vectors (translation in
+  // 12..14, as the engine's world matrices): a sun's view or orthographic
+  // view-projection. Transposed, it is turned; anything else (a perspective
+  // light) and nothing is culled.
+  const auto small = [](float v, float scale) {
+    return std::fabs(v) <= 1e-4f * scale;
+  };
+  float scale = 0.0f;
+  for (float v : sh.light)
+    scale = std::max(scale, std::fabs(v));
+  const float *L = sh.light;
+  if (!(scale > 0.0f) || !std::isfinite(scale))
+    return;
+  if (!(small(L[3], scale) && small(L[7], scale) && small(L[11], scale) &&
+        std::fabs(L[15] - 1.0f) <= 1e-4f)) {
+    if (small(L[12], scale) && small(L[13], scale) && small(L[14], scale) &&
+        std::fabs(L[15] - 1.0f) <= 1e-4f) {
+      float t[16];
+      Transpose(L, t);
+      std::copy(t, t + 16, sh.light);
+    } else {
+      if (!sh.lightRejected)
+        BD_INFO("[shadow-cull] the sun's matrix is not affine ({} {} {} {}): "
+                "no caster is culled",
+                L[3], L[7], L[11], L[15]);
+      sh.lightRejected = true;
+      return;
+    }
+  }
+  // Row vectors: clip = p * M with M[r][c] = register c's component r.
+  double m[16], inv[16];
+  for (int r = 0; r < 4; ++r)
+    for (int col = 0; col < 4; ++col)
+      m[4 * r + col] = sh.prediction[4 * col + r];
+  if (!Invert4(m, inv))
+    return;
+  float pts[8][2];
+  for (int i = 0; i < 8; ++i) {
+    const double clip[4] = {i & 1 ? 1.0 : -1.0, i & 2 ? 1.0 : -1.0,
+                            i & 4 ? 1.0 : 0.0, 1.0};
+    double p[4];
+    for (int col = 0; col < 4; ++col)
+      p[col] = clip[0] * inv[col] + clip[1] * inv[4 + col] +
+               clip[2] * inv[8 + col] + clip[3] * inv[12 + col];
+    if (!(std::fabs(p[3]) > 1e-12) || !std::isfinite(p[0] + p[1] + p[2] + p[3]))
+      return;
+    const double x = p[0] / p[3], y = p[1] / p[3], z = p[2] / p[3];
+    for (int j = 0; j < 2; ++j)
+      pts[i][j] = float(x * sh.light[j] + y * sh.light[4 + j] +
+                        z * sh.light[8 + j] + sh.light[12 + j]);
+    if (!std::isfinite(pts[i][0] + pts[i][1]))
+      return;
+  }
+  // A world distance d is at most d * sqrt(|col0|^2 + |col1|^2) on the plane
+  // (a bound on the 2x3 part's norm, whatever its scaling or skew).
+  {
+    float n2 = 0.0f;
+    for (int j = 0; j < 2; ++j)
+      for (int r = 0; r < 3; ++r)
+        n2 += sh.light[4 * r + j] * sh.light[4 * r + j];
+    sh.lightScale = std::sqrt(n2);
+    if (!(sh.lightScale > 0.0f) || !std::isfinite(sh.lightScale))
+      return;
+  }
+  // Monotone chain, counter-clockwise.
+  {
+    int order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    std::sort(order, order + 8, [&](int i, int j) {
+      return pts[i][0] < pts[j][0] ||
+             (pts[i][0] == pts[j][0] && pts[i][1] < pts[j][1]);
+    });
+    float sorted[8][2];
+    for (int i = 0; i < 8; ++i) {
+      sorted[i][0] = pts[order[i]][0];
+      sorted[i][1] = pts[order[i]][1];
+    }
+    std::memcpy(pts, sorted, sizeof(pts));
+  }
+  int k = 0;
+  for (int i = 0; i < 8; ++i) {
+    while (k >= 2 && Cross(sh.hull[k - 2], sh.hull[k - 1], pts[i]) <= 0.0f)
+      --k;
+    sh.hull[k][0] = pts[i][0];
+    sh.hull[k++][1] = pts[i][1];
+  }
+  for (int i = 6, lower = k + 1; i >= 0; --i) {
+    while (k >= lower && Cross(sh.hull[k - 2], sh.hull[k - 1], pts[i]) <= 0.0f)
+      --k;
+    sh.hull[k][0] = pts[i][0];
+    sh.hull[k++][1] = pts[i][1];
+  }
+  sh.hullCount = k - 1;
+  sh.hullReady = sh.hullCount >= 3;
+}
+
+// Distance from p to the hull, 0 inside.
+float HullDistance(const ShadowCull &sh, const float p[2]) {
+  bool inside = true;
+  float best = 1e30f;
+  for (int i = 0; i < sh.hullCount; ++i) {
+    const float *a = sh.hull[i], *b = sh.hull[(i + 1) % sh.hullCount];
+    if (Cross(a, b, p) < 0.0f)
+      inside = false;
+    const float ex = b[0] - a[0], ey = b[1] - a[1];
+    const float l2 = ex * ex + ey * ey;
+    float t = l2 > 0.0f ? ((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / l2 : 0.0f;
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float dx = p[0] - (a[0] + t * ex), dy = p[1] - (a[1] + t * ey);
+    best = std::min(best, dx * dx + dy * dy);
+  }
+  return inside ? 0.0f : std::sqrt(best);
+}
+
+void LogStats() {
+  const auto now = std::chrono::steady_clock::now();
+  if (now - g.lastLog < std::chrono::seconds(10))
+    return;
+  const bool first = g.lastLog == std::chrono::steady_clock::time_point{};
+  g.lastLog = now;
+  if (first)
+    return;
+  if (Cfg().occlusion) {
+    OcclusionStats &t = g.stats;
+    BD_INFO("[occlusion-skip] 10 s: {} objects in testable views, {} tested "
+            "({} had no view matrix yet, {} with the eye in their bounds), {} "
+            "left out; nodes: {} of {} left out",
+            t.objects, t.tested, t.noViewProj, t.nearEye, t.hiddenObjects,
+            t.skipped, t.nodes);
+    t = OcclusionStats{};
+  }
+  if (Cfg().shadow > 0) {
+    ShadowCull &sh = g.shadow;
+    BD_INFO("[shadow-cull] 10 s: {} of {} sun shadow casters left out ({}; "
+            "{} frames of agreement, {} differences so far)",
+            sh.culled, sh.seen,
+            sh.agree >= 60 ? "on" : sh.mode ? "checking" : "searching",
+            sh.agree, sh.failures);
+    sh.culled = sh.seen = 0;
+  }
+  // Objects not drawn for a long time.
+  for (auto it = g.objects.begin(); it != g.objects.end();)
+    it = g.frame - it->second.lastSeen > 600 ? g.objects.erase(it)
+                                             : std::next(it);
+}
+
+} // namespace
+
+bool Active() { return Cfg().any; }
+
+void NoteViewProj(u32 rows) {
+  if (!Cfg().any || !g.view)
+    return;
+  const auto *p = bd::mem::try_at<be_f32>(rows);
+  if (!p)
+    return;
+  // A shadow pass sets the light's matrix through the same registers.
+  if (g.vp.view == g.view && g.vp.frame == g.frame)
+    return;
+  if (InShadowPass())
+    return;
+  Read(p, g.vp.c, 16);
+  g.vp.view = g.view;
+  g.vp.frame = g.frame;
+  if (Cfg().shadow > 0)
+    VerifyPrediction(g.vp.c);
+}
+
+void SetRenderView(u32 view_object) {
+  if (!Cfg().any)
+    return;
+  if (view_object != g.view)
+    FlushPending();
+  g.view = view_object;
+}
+
+void RenderFrameEnd() {
+  if (!Cfg().any)
+    return;
+  FlushPending();
+  ++g.frame;
+  LogStats();
+}
+
+void ObjectBegin(u32 object) {
+  if (!Cfg().occlusion)
+    return;
+  Scope &sc = g.scope;
+  sc.active = true;
+  sc.testable = false;
+  sc.hidden = nullptr;
+  sc.nodes.clear();
+  if (!object || !g.view || !bd::gpu::occlusion_proxy::Enabled() ||
+      InShadowPass() || !ViewPose(g.view, sc.eye, sc.dir))
+    return;
+  sc.testable = true;
+  sc.key = (u64(g.view) << 32) | object;
+  sc.object = &g.objects[sc.key];
+  sc.object->lastSeen = g.frame;
+  sc.hidden = Decide(sc);
+  ++g.stats.objects;
+  g.stats.hiddenObjects += sc.hidden != nullptr;
+}
+
+void ObjectEnd() {
+  Scope &sc = g.scope;
+  if (!sc.active)
+    return;
+  sc.active = false;
+  if (sc.testable && !sc.nodes.empty()) {
+    bd::gpu::occlusion_proxy::NoteTarget(sc.key);
+    SubmitTest(sc);
+  }
+}
+
+bool NodeHidden(const PPCContext &ctx) {
+  Scope &sc = g.scope;
+  if (!sc.active || !sc.testable)
+    return false;
+  Scope::Node n;
+  if (!NodeSphere(ctx, n.c, n.r))
+    return false;
+  ++g.stats.nodes;
+  if (sc.nodes.size() < 256)
+    sc.nodes.push_back(n);
+  if (!sc.hidden || Dist(n.c, sc.hidden->center) + n.r > sc.hidden->inside)
+    return false;
+  ++g.stats.skipped;
+  return true;
+}
+
+void ShadowPassOpen(u32 camera) {
+  if (Cfg().shadow <= 0)
+    return;
+  ShadowCull &sh = g.shadow;
+  sh.camera = camera;
+  sh.frame = g.frame;
+  sh.verified = false;
+  sh.hullTried = false;
+  sh.hullReady = false;
+  sh.predicted = camera && Predict(sh, camera, sh.prediction);
+}
+
+bool ShadowCasterUnseen(const PPCContext &ctx, double world_radius,
+                        double texel) {
+  if (Cfg().shadow <= 0)
+    return false;
+  ShadowCull &sh = g.shadow;
+  if (sh.frame != g.frame)
+    return false;
+  if (!sh.hullTried)
+    BuildHull(sh);
+  if (!sh.hullReady)
+    return false;
+  if (Cfg().shadow == 1 && g.frame - sh.reflectionFrame <= 2)
+    return false;
+  float center[3], radius;
+  if (!NodeSphere(ctx, center, radius))
+    return false;
+  ++sh.seen;
+  float p[2];
+  for (int j = 0; j < 2; ++j)
+    p[j] = center[0] * sh.light[j] + center[1] * sh.light[4 + j] +
+           center[2] * sh.light[8 + j] + sh.light[12 + j];
+  // The shadow filter reads a few texels around a point; 5 % for rounding.
+  const float reach =
+      float((world_radius * 1.05 + 6.0 * texel) * double(sh.lightScale));
+  if (!(HullDistance(sh, p) > reach))
+    return false;
+  ++sh.culled;
+  return true;
+}
+
+void NoteReflectionDraw() {
+  if (Cfg().shadow > 0)
+    g.shadow.reflectionFrame = g.frame;
+}
+
+} // namespace bd::engine::vis

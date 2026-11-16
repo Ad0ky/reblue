@@ -79,6 +79,8 @@ Most options are in the game's own **Settings** menu. The rest are in `sdmc:/swi
 | `bd_gpu_profile` | 1 | GPU timing in the log: 0 off, 1 render passes, 2 per shader (costs GPU time). |
 | `bd_deko3d_fold_vs_masks` | true | Vertex shaders get their vertex layout's flags built in (same picture, faster). Set false only to rule it out when reporting a graphics problem. |
 | `bd_deko3d_bone_row_zero` | true | Skinning skips a per-read range check (same picture, faster). Set false only to rule it out when reporting a graphics problem. |
+| `bd_occlusion_skip` | false | Experimental: objects completely hidden behind others in the last frames are not drawn. Something uncovered very quickly could appear a frame late. |
+| `bd_shadow_cull_unseen` | 0 | Experimental: objects whose shadow cannot fall inside the view are not drawn into the shadow map. 1 on, except in frames with water reflections; 2 on everywhere. |
 
 Don't add `switch_system_core_mixer`: since 1.3.6 it is ignored, because moving a game sound thread to the system core could freeze the console.
 

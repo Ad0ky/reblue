@@ -33,6 +33,7 @@
 #include "platform/switch_tuning.h"
 #include "gpu/output.h"
 #include "gpu/pass_timer.h"
+#include "gpu/occlusion_proxy.h"
 #include "gpu/render_queue.h"
 #include "gpu/settings.h"
 
@@ -533,6 +534,7 @@ void Video::Present(GuestTexture *frontBuffer) {
 
   const u32 cur = s.frame.load(std::memory_order_relaxed);
   pass_timer::EndFrame(s.command_lists[cur].get(), cur);
+  occlusion_proxy::EndFrame(s.command_lists[cur].get(), cur);
   s.command_lists[cur]->end();
   s.command_list_open = false;
 
