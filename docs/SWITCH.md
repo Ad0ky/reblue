@@ -937,3 +937,27 @@ the Main Thread's update (33-34 ms) now sets the frame. In 237 frames (one
 stretch in the town's first area) the main pass used a matrix up to 0.4 %
 different from the predicted one, found only after the shadow map was drawn:
 every caster now gets 5 % of the view outline's size more room.
+
+## The keyframe sampler's calls by the calling convention (2026-11-16)
+
+bdAnimKeyframeSample is 27-35 % of the Main Thread where the animation sets
+the frame. Split by its calls (c3f6f74's profile, castle street): ~40 % in the
+rotation part (three bdSinCos calls and the quaternion products), ~30 % in the
+per-bone bookkeeping, the rest around the calls; around every call the copy
+moved most of its registers through the context (483 moves at its 16 calls,
+the vector ones as memcpy), because a callee might read any register.
+
+`abi` after a name in localized.txt (tools/switch/localize.py): at its direct
+calls the copy relies on the PowerPC calling convention. It writes back only
+argument registers it changed since the last call (r1, r3-r10, f1-f13), and
+reloads only the return registers and the argument registers a later
+write-back may move; scratch registers (r0, r11, r12, f0, v0-v13) stay in
+their locals. For functions whose callees take no vector arguments (the
+sampler's: bdSinCos, the translation and rotation key samplers, the curve
+functions, itself). 483 -> 279 moves, no vector ones. A liveness pass that
+counts only the code's own reads found nothing read after a call but r1 and
+the results (and v0, through `l_v0 = vTemp;`, a full write the pass does not
+recognise). localize_check.py compares an abi copy's argument registers at
+its calls and r1, r3, f1 and the preserved registers at the end: 300 runs on
+AArch64 (qemu), 154 identical, 145 cut off by the timer, 1 emulator crash
+(seed 201) that the copy without abi has as well.

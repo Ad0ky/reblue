@@ -58,7 +58,7 @@ sub_82275C08
 sub_82189CD0
 sub_82277100
 sub_82422758
-bdAnimKeyframeSample
+bdAnimKeyframeSample abi  # direct calls by the calling convention (localize.py ABI_ARGS)
 sub_82422FC0
 sub_8217AE90
 bdSceneNodeUpdateCollision

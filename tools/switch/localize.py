@@ -129,7 +129,25 @@ def merge_partial_stores(body):
 VOLATILE_ACCESS = re.compile(r'\bREX_(LOAD|STORE)_(U8|U16|U32|U64)\(')
 
 
-def localize(name, body, volatile=False):
+# "abi" in localized.txt (2026-11-16): the copy relies on the PowerPC calling
+# convention at its direct calls. Before a call it writes back only the
+# argument registers it changed since the last call (r1, r3-r10, f1-f13: a
+# value the callee could take as an argument has to be set after the previous
+# call, which clobbered all of these), after it reloads only the return
+# registers (and the argument registers a later write-back may move); scratch
+# registers (r0, r11, r12, f0, v0-v13) stay in their locals, which the caller
+# only reads after writing them again. For functions
+# whose callees take no vector arguments. bdAnimKeyframeSample: ~40 % of its
+# time went to moving registers around its three sincos calls and its
+# samplers (Main Thread, castle town, 2026-11-16).
+ABI_ARGS = {'r1'} | {f'r{i}' for i in range(3, 11)} | {f'f{i}' for i in range(1, 14)}
+ABI_RETS = {'r3', 'f1'}
+ABI_KEEP = {f'r{i}' for i in range(14, 32)} | {f'f{i}' for i in range(14, 32)}
+# What a return hands back: the stack pointer, the results, what the caller keeps.
+ABI_END = {'r1'} | ABI_RETS | ABI_KEEP
+
+
+def localize(name, body, volatile=False, abi=False):
     # volatile: guest memory keeps the recompiled code's volatile accesses
     # (REBLUE_VLOAD/VSTORE in hot_natives.cpp); only the registers become
     # locals. The stvlx/stvrx byte loops stay as they are.
@@ -178,7 +196,7 @@ def localize(name, body, volatile=False):
         if line.lstrip().startswith('//'):
             continue  # the guest disassembly comments
         s = REG.sub(lambda mm: 'l_' + mm.group(1), line)
-        s = CALL.sub(lambda mm: '{ @WB@ ' + mm.group(0) + ' @RL@ }', s)
+        s = CALL.sub(lambda mm: '{ @WB@ ' + mm.group(0) + (' @RL@ @ABI@ }' if abi else ' @RL@ }'), s)
         s = INDIRECT.sub(lambda mm: '{ @WB@ ' + mm.group(0) + ' @RL@ }', s)
         s = TRAP.sub(lambda mm: '{ @WB@ ' + mm.group(0) + ' @RL@ }', s)
         s = RETURN.sub('{ @WB@ return; }', s)
@@ -209,7 +227,7 @@ def localize(name, body, volatile=False):
         out.append(s)
     out.append('\t{ @WB@ }')  # falling off the end
 
-    plan = sync_plan(out, regs)
+    plan = sync_plan(out, regs, abi)
     exact = plan is not None
     if plan is None:  # forms the analysis does not follow: everything at every sync
         plan = ([set(regs)] * len(out), [set(regs)] * len(out), set(regs))
@@ -223,7 +241,7 @@ def localize(name, body, volatile=False):
 
     final = []
     for i, line in enumerate(out):
-        final.append(line.replace('@WB@', wb(wbs[i])).replace('@RL@', rl(rls[i])))
+        final.append(line.replace(' @ABI@', '').replace('@WB@', wb(wbs[i])).replace('@RL@', rl(rls[i])))
     final, owed = speculate_flush(final)
 
     head = [f'// {name}: {len(regs)} registers localized, {len(callees)} callees, '
@@ -618,7 +636,7 @@ BY_REF = re.compile(r'\bl_(\w+) = hot_t\d+;')
 MENTION = re.compile(r'\bl_([rfv]\d+)\b')
 
 
-def sync_plan(out, regs):
+def sync_plan(out, regs, abi=False):
     regs = set(regs)
     # Group lines into statements: a `for (...)` header with its one-line
     # body; a braced block over several lines (only when nothing in it jumps,
@@ -667,6 +685,7 @@ def sync_plan(out, regs):
     for st in stmts:
         s = st.strip()
         is_call = '@RL@' in s
+        is_abi = '@ABI@' in s
         is_ret = 'return;' in s
         cond = s.startswith('if')
         targets = GOTO.findall(s)
@@ -690,7 +709,7 @@ def sync_plan(out, regs):
         if falls:
             succ.append(None)  # next statement
         succ += [labels[t] for t in targets]
-        info.append(dict(call=is_call, ret=is_ret, cond=cond, succ=succ,
+        info.append(dict(call=is_call, abi=is_abi, ret=is_ret, cond=cond, succ=succ,
                          reads=reads, writes=writes | kill, kill=kill, sync='@WB@' in s))
 
     def successors(k):
@@ -740,8 +759,18 @@ def sync_plan(out, regs):
             it = info[k]
             uses = set(it['reads'])
             if it['sync']:
-                uses |= din[k]  # the write-back reads the dirty locals
-            if it['call']:
+                # the write-back reads the dirty locals it moves
+                if it['abi']:
+                    uses |= din[k] & ABI_ARGS
+                elif abi and not it['call']:
+                    uses |= din[k] & ABI_END
+                else:
+                    uses |= din[k]
+            if it['call'] and it['abi']:
+                # the return and argument registers live after it are
+                # reloaded: the other locals carry their values through
+                new_in = uses | (new_out - ABI_RETS - ABI_ARGS)
+            elif it['call']:
                 if it['cond']:
                     new_in = uses | new_out
                 else:
@@ -761,6 +790,16 @@ def sync_plan(out, regs):
         for line_no in idx[k]:
             wbs[line_no] = din[k] & regs
             rls[line_no] = lout[k] & regs
+            if it['abi']:
+                wbs[line_no] &= ABI_ARGS
+                # An argument register a later write-back may move gets the
+                # callee's value, as in the original (a stale local would hand
+                # the next callee a different value in a register it does not
+                # read); scratch registers are not reloaded.
+                rls[line_no] &= ABI_RETS | ABI_ARGS
+            elif abi and it['sync'] and not it['call']:
+                # a return, or the end of the function
+                wbs[line_no] &= ABI_END
     return wbs, rls, lin[0] if n else set()
 
 
@@ -777,6 +816,7 @@ def main():
     # fifth:0-99 by position), to find a copy that misbehaves without a build.
     # "volatile" on the batch's first line keeps its guest accesses volatile.
     batch, batch_of, volatile_batches = 'first', {}, set()
+    abi_names = set()
     for raw in open(listing, encoding='utf-8'):
         m = re.match(r'^#\s*(\w+) batch\b', raw, re.I)
         if m:
@@ -785,7 +825,9 @@ def main():
                 volatile_batches.add(batch)
         line = raw.split('#', 1)[0].split()
         if line:
-            wanted.append((line[0], len(line) > 1 and line[1] == 'hooked'))
+            wanted.append((line[0], 'hooked' in line[1:]))
+            if 'abi' in line[1:]:
+                abi_names.add(line[0])
             batch_of[line[0]] = batch
     bodies = find_bodies(gen, {n for n, _ in wanted})
 
@@ -799,7 +841,8 @@ def main():
                 hooks.append(f'REBLUE_HOT_CALLER_ORIGINAL({name})')
             continue
         result, why = localize(name, bodies[name],
-                               batch_of.get(name, 'first') in volatile_batches)
+                               batch_of.get(name, 'first') in volatile_batches,
+                               name in abi_names)
         if result is None:
             report.append(f'{name}: left to the recompiled code ({why})')
             if hooked:  # its hook still calls bd::hot::Call_NAME

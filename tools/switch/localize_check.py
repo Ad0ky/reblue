@@ -72,19 +72,31 @@ static jmp_buf g_stop;
 static unsigned long long Mix(unsigned long long x) {
   x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33; return x;
 }
+// An "abi" copy (localize.py) leaves the scratch registers in its locals: at
+// a call only the argument registers count (r1, r3-r10, f1-f13), at the end
+// only r1, r3 and f1 (and what the caller keeps, which neither version
+// touches in the context).
+static int g_abi;      // the function under test is an abi copy
+static int g_at_end;   // HashRegs is hashing the final register file
+static bool Counts(char kind, int i) {
+  if (!g_abi) return true;
+  if (kind == 'r') return i == 1 || i == 2 || i == 13 || i == 3 || (!g_at_end && i >= 4 && i <= 10);
+  if (kind == 'f') return i == 1 || (!g_at_end && i >= 2 && i <= 13);
+  return i >= 14;  // vector registers: v0-v13 are scratch
+}
 static unsigned long long HashRegs(const PPCContext &c) {
   unsigned long long h = 1469598103934665603ull;
   auto add = [&](const void *p, size_t n) { const unsigned char *b = (const unsigned char *)p; for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull; };
   const PPCRegister *r[] = {&c.r0,&c.r1,&c.r2,&c.r3,&c.r4,&c.r5,&c.r6,&c.r7,&c.r8,&c.r9,&c.r10,&c.r11,&c.r12,&c.r13};
-  for (auto *x : r) add(&x->u64, 8);
+  for (int i = 0; i < 14; ++i) if (Counts('r', i)) add(&r[i]->u64, 8);
   // NaNs compare as one value: which operand's payload a NaN result carries
   // depends on operand order, which the two compilations may choose
   // differently for commutative operations; the game never reads a payload.
   auto addf64 = [&](u64 v) { if ((v & 0x7FF0000000000000ull) == 0x7FF0000000000000ull && (v & 0xFFFFFFFFFFFFFull)) v = 0x7FF8000000000000ull; add(&v, 8); };
   auto addv = [&](const PPCVRegister *x) { for (int k = 0; k < 4; ++k) { u32 w = x->u32[k]; if ((w & 0x7F800000u) == 0x7F800000u && (w & 0x7FFFFFu)) w = 0x7FC00000u; add(&w, 4); } };
   const PPCRegister *f[] = {&c.f0,&c.f1,&c.f2,&c.f3,&c.f4,&c.f5,&c.f6,&c.f7,&c.f8,&c.f9,&c.f10,&c.f11,&c.f12,&c.f13};
-  for (auto *x : f) addf64(x->u64);
-  for (const PPCVRegister *x : {VLIST128C}) addv(x);
+  for (int i = 0; i < 14; ++i) if (Counts('f', i)) addf64(f[i]->u64);
+  { int i = 0; for (const PPCVRegister *x : {VLIST128C}) { if (Counts('v', i)) addv(x); ++i; } }
   // The float mode a callee or the caller is handed (flush-to-zero on/off).
   { const unsigned fm = (c.fpscr.csr & c.fpscr.FlushMask) == c.fpscr.FlushMask; add(&fm, 4); }
   return h;
@@ -270,7 +282,10 @@ static int RunPair(Fn o, Fn n, unsigned seed) {
   if (na != nb) { std::printf("    calls: %u vs %u\n", na, nb); bad = 1; }
   for (unsigned i = 0; i < na && i < nb; ++i) if (ra[i].id != g_rec[i].id || ra[i].hash != g_rec[i].hash) {
     std::printf("    call %u (callee %u): registers differ\n", i, ra[i].id); bad = 1; break; }
-  if (HashRegs(ca) != HashRegs(cb)) { std::printf("    final registers differ\n"); DiffRegs(ca, cb); bad = 1;
+  g_at_end = 1;
+  const bool end_differs = HashRegs(ca) != HashRegs(cb);
+  g_at_end = 0;
+  if (end_differs) { std::printf("    final registers differ\n"); DiffRegs(ca, cb); bad = 1;
     const char *nm = "r"; (void)nm;
     for (int i = 0; i < 14 && 0; ++i) {}
   }
@@ -301,6 +316,7 @@ int main(int argc, char **argv) {
     for (int seed = 0; seed < runs; ++seed) {
       fflush(stdout);
       pid_t pid = fork();
+      g_abi = t.abi;
       if (pid == 0) { int r = RunPair(t.o, t.n, seed); fflush(stdout); _exit(r); }
       int st = 0; waitpid(pid, &st, 0);
       if (WIFEXITED(st) && WEXITSTATUS(st) == 0) ++same;
@@ -311,7 +327,7 @@ int main(int argc, char **argv) {
         bool both = false;
         if (WIFSIGNALED(st)) {
           pid_t p2 = fork();
-          if (p2 == 0) { g_only_original = 1; _exit(RunPair(t.o, t.n, seed)); }
+          if (p2 == 0) { g_only_original = 1; g_abi = t.abi; _exit(RunPair(t.o, t.n, seed)); }
           int st2 = 0; waitpid(p2, &st2, 0);
           both = WIFSIGNALED(st2) && WTERMSIG(st2) == WTERMSIG(st);
         }
@@ -348,7 +364,7 @@ def main():
     root = os.path.abspath(a.root)
     gen = os.path.join(root, 'generated')
     listing = os.path.join(root, 'src', 'platform', 'switch', 'hot', 'localized.txt')
-    names, volatile = [], set()
+    names, volatile, abi_names = [], set(), set()
     vol_batch = False
     for raw in open(listing, encoding='utf-8'):
         m = re.match(r'^#\s*(\w+) batch\b', raw, re.I)
@@ -357,6 +373,8 @@ def main():
         line = raw.split('#', 1)[0].split()
         if line:
             names.append(line[0])
+            if 'abi' in line[1:]:
+                abi_names.add(line[0])
             if vol_batch:
                 volatile.add(line[0])
     if a.only:
@@ -368,7 +386,7 @@ def main():
     for n in names:
         if n not in bodies:
             continue
-        result, why = localize.localize(n, bodies[n], n in volatile)
+        result, why = localize.localize(n, bodies[n], n in volatile, n in abi_names)
         if result is None:
             print(f'{n}: not localized ({why})')
             continue
@@ -403,8 +421,8 @@ def main():
     src.append('struct T { const char *name; Fn o, n; };\ntypedef void (*Fn)(PPCContext &, uint8_t *);')
     src = '\n'.join(src)
     src = src.replace('struct T { const char *name; Fn o, n; };\ntypedef void (*Fn)(PPCContext &, uint8_t *);', '')
-    src += '\ntypedef void (*Fn)(PPCContext &, uint8_t *);\nstruct T { const char *name; Fn o, n; };\n'
-    src += 'static const T kTests[] = {\n' + ''.join(f'  {{"{n}", o_{n}, n_{n}}},\n' for n in tests) + '};\n'
+    src += '\ntypedef void (*Fn)(PPCContext &, uint8_t *);\nstruct T { const char *name; Fn o, n; int abi; };\n'
+    src += 'static const T kTests[] = {\n' + ''.join(f'  {{"{n}", o_{n}, n_{n}, {int(n in abi_names)}}},\n' for n in tests) + '};\n'
     src += driver.replace('typedef void (*Fn)(PPCContext &, uint8_t *);\n', '')
 
     sdk = os.path.join(root, 'thirdparty', 'rexglue-sdk')
