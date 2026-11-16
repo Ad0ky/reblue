@@ -6,6 +6,7 @@
  * @license     BSD 3-Clause License
  */
 
+#include <cstdio>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -648,6 +649,13 @@ void LoadConfig(const std::filesystem::path& config_path) {
     REXLOG_DEBUG("Loaded config from {}", config_path.string());
   } catch (const toml::parse_error& err) {
     REXLOG_ERROR("Failed to parse config {}: {}", config_path.string(), err.what());
+    // This runs before the log file is open: stderr (rex_stderr.log on the
+    // Switch) is where it can be seen. Every setting keeps its default then.
+    std::fprintf(stderr,
+                 "[config] %s could not be read, every setting keeps its "
+                 "default: %s (line %u)\n",
+                 config_path.string().c_str(), std::string(err.description()).c_str(),
+                 unsigned(err.source().begin.line));
   }
 }
 
