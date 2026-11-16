@@ -134,10 +134,14 @@ bool NodeSphere(const PPCContext &ctx, float center[3], float &radius) {
 
 // ---- the Draw Thread's state (one thread: no locks) ----
 
+// The latest g_mViewProj written outside a shadow pass. A view can set
+// several (the sky first, without the camera's translation, then the scene):
+// an object is tested with the one in force at its own draws.
 struct ViewProj {
   float c[16] = {}; // registers 32..35: clip = (dot(p, c0), .. dot(p, c3))
   u32 view = 0;
   u32 frame = ~0u;
+  u32 serial = 0;   // counts the writes
 };
 
 struct Test { // one submitted rectangle
@@ -157,6 +161,10 @@ struct Object {
 
 struct Scope {
   bool active = false, testable = false;
+  u32 vpSerial = 0;   // g.vp.serial at the object's last node
+  bool vpMixed = false; // its nodes were drawn under different matrices
+  bool vpSeen = false;
+  ViewProj vp;
   u64 key = 0;
   Object *object = nullptr;
   const Test *hidden = nullptr; // nodes inside it are left out
@@ -187,6 +195,8 @@ struct ShadowCull {
   float prediction[16] = {};
   bool hullTried = false, hullReady = false;
   bool lightRejected = false;
+  bool sawWrite = false;   // the camera's view set a matrix, none agreed yet
+  float firstWrite[16] = {};
   float lightScale = 1.0f; // world length to light-plane length, at most
   float light[16] = {};
   float hull[16][2] = {};
@@ -211,7 +221,10 @@ constexpr float kTurnCos = 0.99863f;  // 3 degrees
 constexpr float kTurnTan = 0.05241f;
 constexpr float kNodeSlack = 0.5f;    // of the object's radius
 constexpr float kEyeSlack = 1.0f;
-constexpr u32 kMaxAge = 3;            // frames an answer stays usable
+// Frames an answer stays usable: it comes back when the GPU has finished its
+// frame, a few frames after the test (the render queue and the frame ring);
+// the camera check below is what keeps it safe.
+constexpr u32 kMaxAge = 8;
 constexpr u32 kZerosNeeded = 2;
 
 bool ViewPose(u32 view, float eye[3], float dir[3]) {
@@ -269,7 +282,8 @@ void SubmitTest(Scope &sc) {
   OcclusionStats &st = g.stats;
   if (sc.nodes.empty())
     return;
-  if (g.vp.view != g.view || g.vp.frame != g.frame) {
+  if (!sc.vpSeen || sc.vpMixed || sc.vp.view != g.view ||
+      sc.vp.frame != g.frame) {
     ++st.noViewProj;
     return;
   }
@@ -294,7 +308,7 @@ void SubmitTest(Scope &sc) {
   const float inside = radius * (1.0f + kNodeSlack);
   const float eyeSlack = radius * kEyeSlack;
   const float tested = inside + eyeSlack;
-  const float *c = g.vp.c;
+  const float *c = sc.vp.c;
   const auto row = [&](int i) {
     return center[0] * c[4 * i] + center[1] * c[4 * i + 1] +
            center[2] * c[4 * i + 2] + c[4 * i + 3];
@@ -468,11 +482,49 @@ void Search(ShadowCull &sh, u32 view, const float actual[16]) {
     }
 }
 
-// The main pass has set its matrix: is it what the shadow pass predicted?
+void ViewEndMismatch(const float actual[16]);
+
+// A camera's view-projection takes the camera's own eye to x = y = w = 0. The
+// sky's (drawn first, without the camera's translation) does not, unless the
+// eye is at the origin: only a matrix that does is the scene's.
+bool EyeCentered(u32 view, const float c[16]) {
+  float eye[3], dir[3];
+  if (!ViewPose(view, eye, dir))
+    return false;
+  const float e = std::sqrt(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]);
+  for (int row : {0, 1, 3}) {
+    const float *r = c + 4 * row;
+    const float n = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    const float v = eye[0] * r[0] + eye[1] * r[1] + eye[2] * r[2] + r[3];
+    if (!(std::fabs(v) <= 1e-3f * (n * e + std::fabs(r[3])) + 1e-3f * n))
+      return false;
+  }
+  return true;
+}
+
+// The main pass has set a matrix: is it what the shadow pass predicted?
 void VerifyPrediction(const float actual[16]) {
   ShadowCull &sh = g.shadow;
   if (sh.frame != g.frame || sh.verified || g.view != sh.camera || !sh.camera)
     return;
+  // The camera's view sets several matrices (the sky's first): any of them
+  // agreeing is the agreement; none by the view's end is a difference.
+  if (sh.mode && sh.predicted && Close(sh.prediction, actual, 2e-4f) &&
+      EyeCentered(sh.camera, actual)) {
+    sh.verified = true;
+    sh.sawWrite = false;
+    if (++sh.agree == 60 && !sh.logged) {
+      sh.logged = true;
+      BD_INFO("[shadow-cull] 60 frames of agreement: on");
+    }
+    return;
+  }
+  if (sh.mode) {
+    if (!sh.sawWrite)
+      std::memcpy(sh.firstWrite, actual, sizeof(sh.firstWrite));
+    sh.sawWrite = true;
+    return;
+  }
   sh.verified = true;
   if (!sh.mode) {
     if (g.frame >= sh.nextSearchFrame && sh.searches < 20) {
@@ -491,12 +543,13 @@ void VerifyPrediction(const float actual[16]) {
     }
     return;
   }
-  if (sh.predicted && Close(sh.prediction, actual, 2e-4f)) {
-    if (++sh.agree == 60 && !sh.logged) {
-      sh.logged = true;
-      BD_INFO("[shadow-cull] 60 frames of agreement: on");
-    }
-  } else {
+  ViewEndMismatch(actual);
+}
+
+// The camera's view ended (or the frame did) and no matrix it set agreed.
+void ViewEndMismatch(const float actual[16]) {
+  ShadowCull &sh = g.shadow;
+  {
     if (sh.agree >= 60 || sh.failures < 4 || sh.failures % 200 == 0) {
       // How far off, and whether the camera object read now (at the main
       // pass) gives the matrix: then the game changed it after the shadow
@@ -518,6 +571,15 @@ void VerifyPrediction(const float actual[16]) {
     ++sh.failures;
     sh.agree = 0;
     sh.logged = false;
+  }
+}
+
+void CloseCameraView() {
+  ShadowCull &sh = g.shadow;
+  if (sh.sawWrite && !sh.verified && sh.frame == g.frame) {
+    sh.verified = true;
+    sh.sawWrite = false;
+    ViewEndMismatch(sh.firstWrite);
   }
 }
 
@@ -691,13 +753,17 @@ void NoteViewProj(u32 rows) {
   if (!p)
     return;
   // A shadow pass sets the light's matrix through the same registers.
-  if (g.vp.view == g.view && g.vp.frame == g.frame)
-    return;
   if (InShadowPass())
     return;
-  Read(p, g.vp.c, 16);
+  float c[16];
+  Read(p, c, 16);
+  if (g.vp.view == g.view && g.vp.frame == g.frame &&
+      std::memcmp(c, g.vp.c, sizeof(c)) == 0)
+    return;
+  std::memcpy(g.vp.c, c, sizeof(c));
   g.vp.view = g.view;
   g.vp.frame = g.frame;
+  ++g.vp.serial;
   if (Cfg().shadow > 0)
     VerifyPrediction(g.vp.c);
 }
@@ -705,12 +771,16 @@ void NoteViewProj(u32 rows) {
 void SetRenderView(u32 view_object) {
   if (!Cfg().any)
     return;
+  if (view_object != g.view && Cfg().shadow > 0 && g.view == g.shadow.camera)
+    CloseCameraView();
   g.view = view_object;
 }
 
 void RenderFrameEnd() {
   if (!Cfg().any)
     return;
+  if (Cfg().shadow > 0)
+    CloseCameraView();
   ++g.frame;
   LogStats();
 }
@@ -723,6 +793,7 @@ void ObjectBegin(u32 object) {
   sc.testable = false;
   sc.hidden = nullptr;
   sc.nodes.clear();
+  sc.vpSeen = sc.vpMixed = false;
   if (!object || !g.view || !bd::gpu::occlusion_proxy::Enabled() ||
       InShadowPass() || !ViewPose(g.view, sc.eye, sc.dir))
     return;
@@ -753,6 +824,14 @@ bool NodeHidden(const PPCContext &ctx) {
   if (!NodeSphere(ctx, n.c, n.r))
     return false;
   ++g.stats.nodes;
+  // The matrix these draws use: the latest written (the game sets it before
+  // the draws it is for).
+  if (!sc.vpSeen) {
+    sc.vp = g.vp;
+    sc.vpSeen = true;
+  } else if (g.vp.serial != sc.vp.serial) {
+    sc.vpMixed = true;
+  }
   if (sc.nodes.size() < 256)
     sc.nodes.push_back(n);
   if (!sc.hidden || Dist(n.c, sc.hidden->center) + n.r > sc.hidden->inside)
@@ -768,6 +847,7 @@ void ShadowPassOpen(u32 camera) {
   sh.camera = camera;
   sh.frame = g.frame;
   sh.verified = false;
+  sh.sawWrite = false;
   sh.hullTried = false;
   sh.hullReady = false;
   sh.predicted = camera && Predict(sh, camera, sh.prediction);

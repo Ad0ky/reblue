@@ -900,3 +900,20 @@ the town differed every frame (1,569 differences), so it never culled: the
 mismatch line now gives the size of the difference and whether the camera
 object read again at the main pass matches (the game changing the camera
 between the shadow pass and the main pass).
+
+Second run (5e980d4): the tests ran (up to 121 a frame in the castle street),
+7.6-15.2 of them found their object hidden, none left out. Two causes, both
+fixed: (1) the test took the first g_mViewProj of each view and frame, and a
+view sets several (in the town the first differs from the scene's by its whole
+size: the sky's, without the camera's translation), so a rectangle could stand
+in the wrong place; now each object is tested with the matrix in force at its
+own draws (not tested at all if they used more than one). (2) An answer comes
+back when the GPU has finished its frame, more than 3 frames after the test:
+the age limit is 8 frames, the camera check stays as it was. For the shadow
+cull, any matrix the camera's view sets in the frame may agree with the
+prediction (a difference is decided when the view ends), but only one that
+takes the camera's eye to x = y = w = 0: the scene's, not the sky's.
+Measured on the way: only ~6-12 % of the tested objects were hidden, far
+below the 61-68 % of characters' draws that shade no pixel: most of those
+draws belong to objects that are visible (parts covered by the object itself,
+for example), which this test cannot leave out.
