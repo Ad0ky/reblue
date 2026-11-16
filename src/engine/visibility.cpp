@@ -8,10 +8,10 @@
  * (hidden behind buildings and each other), and the sun shadow pass is another
  * 550-1,650 draws.
  *
- * bd_occlusion_skip. Per object (bdCameraRender) and view: when the view has
- * drawn everything (bdRenderViewSubmit returns), a rectangle around the
- * object's bounds, at the depth of their nearest point, is tested against the
- * depth buffer (gpu/occlusion_proxy.cpp). When the last two answers were "no fragment
+ * bd_occlusion_skip. Per object (bdCameraRender) and view: a rectangle around
+ * the object's bounds, at the depth of their nearest point, is tested against
+ * the depth buffer its draws went to, just before the game leaves that target
+ * (then everything the pass draws is in it; gpu/occlusion_proxy.cpp). When the last two answers were "no fragment
  * passed", the newest is at most 3 frames old, and since that test the camera
  * moved and turned less than the margins the rectangle was built with, the
  * object's nodes that still lie inside the tested bounds are not drawn. The
@@ -195,16 +195,7 @@ struct ShadowCull {
   u64 seen = 0, culled = 0, failures = 0;
 };
 
-// A test waiting for its view to finish: the occluders drawn after the object
-// (buildings after characters) have to be in the depth buffer first.
-struct Pending {
-  u64 key;
-  float x0, y0, x1, y1, z;
-  bool nearIsLess;
-};
-
 struct State {
-  std::vector<Pending> pending;
   u32 frame = 0;
   u32 view = 0;
   ViewProj vp;
@@ -345,15 +336,8 @@ void SubmitTest(Scope &sc) {
   t.inside = inside;
   t.eyeSlack = eyeSlack;
   ++st.tested;
-  g.pending.push_back({sc.key, ndc[0], ndc[1], ndc[2], ndc[3], z, b < 0.0f});
-}
-
-// At the end of a view: its tests, against everything it drew.
-void FlushPending() {
-  for (const Pending &p : g.pending)
-    bd::gpu::occlusion_proxy::Submit(p.key, g.frame, p.x0, p.y0, p.x1, p.y1,
-                                     p.z, p.nearIsLess);
-  g.pending.clear();
+  bd::gpu::occlusion_proxy::Submit(sc.key, g.frame, ndc[0], ndc[1], ndc[2],
+                                   ndc[3], z, b < 0.0f);
 }
 
 // ---- shadow casters ----
@@ -513,10 +497,24 @@ void VerifyPrediction(const float actual[16]) {
       BD_INFO("[shadow-cull] 60 frames of agreement: on");
     }
   } else {
-    if (sh.agree >= 60 || sh.failures < 4)
+    if (sh.agree >= 60 || sh.failures < 4 || sh.failures % 200 == 0) {
+      // How far off, and whether the camera object read now (at the main
+      // pass) gives the matrix: then the game changed it after the shadow
+      // pass read it.
+      float now[16];
+      const bool readNow = Predict(sh, sh.camera, now);
+      float diff = 0.0f, scale = 0.0f;
+      for (int i = 0; i < 16; ++i) {
+        scale = std::max(scale, std::fabs(actual[i]));
+        diff = std::max(diff, std::fabs(sh.prediction[i] - actual[i]));
+      }
       BD_INFO("[shadow-cull] the predicted view matrix differed from the main "
-              "pass's after {} frames of agreement: off until 60 agree again",
-              sh.agree);
+              "pass's after {} frames of agreement (by {:.2e} of {:.2e}{}; "
+              "read again now it {}): off until 60 agree again",
+              sh.agree, diff, scale, sh.predicted ? "" : ", no prediction",
+              !readNow ? "cannot be read"
+              : Close(now, actual, 2e-4f) ? "matches" : "differs too");
+    }
     ++sh.failures;
     sh.agree = 0;
     sh.logged = false;
@@ -707,15 +705,12 @@ void NoteViewProj(u32 rows) {
 void SetRenderView(u32 view_object) {
   if (!Cfg().any)
     return;
-  if (view_object != g.view)
-    FlushPending();
   g.view = view_object;
 }
 
 void RenderFrameEnd() {
   if (!Cfg().any)
     return;
-  FlushPending();
   ++g.frame;
   LogStats();
 }
@@ -746,7 +741,6 @@ void ObjectEnd() {
     return;
   sc.active = false;
   if (sc.testable && !sc.nodes.empty()) {
-    bd::gpu::occlusion_proxy::NoteTarget(sc.key);
     SubmitTest(sc);
   }
 }

@@ -886,3 +886,17 @@ rendered. What is left that keeps the picture: drawing less.
   difference). The sun's matrix must be affine (else nothing is culled). 1
   leaves frames with a plane reflection alone, 2 culls there too. Log:
   `[shadow-cull]`.
+
+First runs with both on (2026-11-16, 5806a78, castle street): bd_occlusion_skip
+sent ~120 tests a frame and ran none: they waited for the end of the view, and
+by then the game had bound another target ("not run" 65-102 a frame). Now each
+test is recorded right after its object's draws with the target and viewport
+they went to, and the tests of a target run in the render thread just before
+the game binds another render target or depth buffer (gpu/hooks/state.cpp),
+when the pass has drawn everything into it; tests whose target is still bound
+at the present are dropped. bd_shadow_cull_unseen found the view's matrix in
+the view object at +0x8c and agreed for 743 frames in the first area, then in
+the town differed every frame (1,569 differences), so it never culled: the
+mismatch line now gives the size of the difference and whether the camera
+object read again at the main pass matches (the game changing the camera
+between the shadow pass and the main pass).

@@ -26,17 +26,18 @@ struct Result {
 // bd_occlusion_skip, on deko3d, and the counters have not failed their check.
 bool Enabled();
 
-// From the thread that issues the draws, in order with them: tests the
-// rectangle (normalized device coordinates, y up) at depth z against the
-// depth buffer of the target bound at that point. near_is_less: a smaller
-// depth is nearer. The result arrives under 'key' with 'token'.
+// From the thread that issues the draws, right after an object's draws:
+// the rectangle (normalized device coordinates, y up) at depth z is tested
+// against the depth buffer those draws went to, with their viewport, once
+// that target is about to be left (everything its pass draws is in it then).
+// near_is_less: a smaller depth is nearer. The result arrives under 'key'
+// with 'token'.
 void Submit(u64 key, u32 token, float x0, float y0, float x1, float y1,
             float z, bool near_is_less);
 
-// From the thread that issues the draws, right after an object's draws:
-// remembers the depth buffer and viewport they went to. A later Submit for
-// the key is only carried out against that same buffer, with that viewport.
-void NoteTarget(u64 key);
+// Render thread, gpu/hooks/state.cpp: the guest is about to bind another
+// render target or depth buffer. Runs the tests waiting on the bound one.
+void BeforeTargetChange(const void *new_rt, const void *new_ds);
 
 // The newest result for the key, from any thread. False if there is none.
 bool Latest(u64 key, Result &out);

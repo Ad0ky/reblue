@@ -74,12 +74,16 @@ struct Slot {
 };
 Slot g_slots[kNumFrames];
 
-// Render thread only: where each key's object was drawn (NoteTarget).
-struct Target {
+// Render thread only: tests waiting for their target to be left.
+struct Pending {
+  u64 key;
+  u32 token;
+  float x0, y0, x1, y1, z;
+  bool nearIsLess;
   GuestTexture *rt, *ds;
   plume::RenderViewport viewport;
 };
-std::unordered_map<u64, Target> g_targets;
+std::vector<Pending> g_pending;
 
 std::mutex g_resultsMutex;
 std::unordered_map<u64, Result> g_results;
@@ -148,10 +152,12 @@ void Report(VideoState &s, Slot &slot) {
   ++slot.reports;
 }
 
-void Exec(u64 key, u32 token, float x0, float y0, float x1, float y1, float z,
-          bool near_is_less) {
+void Exec(const Pending &p) {
+  const u64 key = p.key;
+  const u32 token = p.token;
+  const float x0 = p.x0, y0 = p.y0, x1 = p.x1, y1 = p.y1, z = p.z;
+  const bool near_is_less = p.nearIsLess;
   auto &s = state();
-  std::lock_guard lock(s.mutex);
   if (!s.ready || !s.device || g_failed.load(std::memory_order_relaxed))
     return;
   BeginCommandList(s);
@@ -165,9 +171,7 @@ void Exec(u64 key, u32 token, float x0, float y0, float x1, float y1, float z,
     return;
   }
   GuestTexture *rt = s.render_target, *ds = s.depth_stencil;
-  const auto target = g_targets.find(key);
-  if (target == g_targets.end() || target->second.ds != ds ||
-      target->second.rt != rt) {
+  if (p.ds != ds || p.rt != rt) {
     ++g_stats.wrongTarget;
     return;
   }
@@ -177,7 +181,7 @@ void Exec(u64 key, u32 token, float x0, float y0, float x1, float y1, float z,
 
   // The viewport the object was drawn with (D3D: y down), then the target's
   // bounds.
-  const plume::RenderViewport vp = target->second.viewport;
+  const plume::RenderViewport vp = p.viewport;
   const float fx0 = vp.x + (x0 * 0.5f + 0.5f) * vp.width;
   const float fx1 = vp.x + (x1 * 0.5f + 0.5f) * vp.width;
   const float fy0 = vp.y + (0.5f - y1 * 0.5f) * vp.height;
@@ -237,7 +241,7 @@ void LogStats() {
   const double f = double(t.frames);
   BD_INFO("[occlusion] {} frames: {:.1f} tests a frame, {:.1f} hidden ({:.1f} "
           "of them off the target), {:.1f} over the limit of {}, {:.1f} not "
-          "run (the object's depth buffer no longer bound)",
+          "run (their target was not left before the present)",
           t.frames, t.tests / f, t.hidden / f, t.offTarget / f, t.dropped / f,
           kMaxTests, t.wrongTarget / f);
   t = Stats{};
@@ -254,19 +258,27 @@ void Submit(u64 key, u32 token, float x0, float y0, float x1, float y1,
             float z, bool near_is_less) {
   if (!Enabled())
     return;
-  rq::Run([=] { Exec(key, token, x0, y0, x1, y1, z, near_is_less); });
+  rq::Run([=] {
+    auto &s = state();
+    if (g_pending.size() >= kMaxTests) {
+      ++g_stats.dropped;
+      return;
+    }
+    g_pending.push_back({key, token, x0, y0, x1, y1, z, near_is_less,
+                         s.render_target, s.depth_stencil, s.viewport});
+  });
 }
 
-void NoteTarget(u64 key) {
-  if (!Enabled())
+void BeforeTargetChange(const void *new_rt, const void *new_ds) {
+  if (g_pending.empty())
     return;
-  rq::Run([key] {
-    auto &s = state();
-    std::lock_guard lock(s.mutex);
-    if (g_targets.size() > 8192)
-      g_targets.clear();
-    g_targets[key] = Target{s.render_target, s.depth_stencil, s.viewport};
-  });
+  auto &s = state();
+  if (new_rt == s.render_target && new_ds == s.depth_stencil)
+    return;
+  std::lock_guard lock(s.mutex);
+  for (const Pending &p : g_pending)
+    Exec(p);
+  g_pending.clear();
 }
 
 bool Latest(u64 key, Result &out) {
@@ -306,6 +318,10 @@ void EndFrame(plume::RenderCommandList * /*list*/, u32 slot_index) {
   if (slot_index >= kNumFrames)
     return;
   Slot &slot = g_slots[slot_index];
+  // Tests whose target was never left before the present: not run (the
+  // present may have drawn over it).
+  g_stats.wrongTarget += g_pending.size();
+  g_pending.clear();
   if (!slot.open)
     return;
   slot.open = false;

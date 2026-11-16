@@ -19,6 +19,7 @@
 #include "core/logging.h"
 #include "cpu/hot_calls.h"
 #include "engine/visibility.h"
+#include "gpu/occlusion_proxy.h"
 #include "gpu/constant_buffers.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
@@ -101,6 +102,7 @@ void D3DDevice_SetRenderTarget_hook(
   bd::gpu::WriteDefaultViewport(pDevice, surface);
   bd::gpu::rq::Run([surface] {
     auto &s = bd::gpu::state();
+    bd::gpu::occlusion_proxy::BeforeTargetChange(surface, s.depth_stencil);
 
     // FlushRenderState bakes the new RT's format into the PSO, so the cached
     // framebuffer holding the old RTV has to go with it.
@@ -148,6 +150,7 @@ void D3DDevice_SetDepthStencilSurface_hook(
   bd::gpu::WriteDefaultViewport(pDevice, surface);
   bd::gpu::rq::Run([surface] {
     auto &s = bd::gpu::state();
+    bd::gpu::occlusion_proxy::BeforeTargetChange(s.render_target, surface);
 
     // Depth surface change drops the cached framebuffer (same #613 reason as
     // SetRenderTarget above).
