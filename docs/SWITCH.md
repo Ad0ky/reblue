@@ -917,3 +917,13 @@ Measured on the way: only ~6-12 % of the tested objects were hidden, far
 below the 61-68 % of characters' draws that shade no pixel: most of those
 draws belong to objects that are visible (parts covered by the object itself,
 for example), which this test cannot leave out.
+
+Third run (631dc50, castle street): bd_occlusion_skip left objects out for the
+first time: in the last 10 s window 8,137 objects (9,412 of 46,829 nodes, ~40
+draws a frame of ~3,300), 39 of 81 tests a frame hidden; the Draw Thread's
+render 32.9 ms against 36-39 ms in like windows without it; frame rate within
+the noise (24.0 fps against 23.3). No visible difference reported in earlier
+runs. bd_shadow_cull_unseen still never agreed: the place it had learned
+(+0x8c) matched an identity matrix (scale 1.0, a menu's) and is not the
+scene's. Now only matrices centered on the camera's eye are searched, and a
+place that gives no 60 agreeing frames in 300 differences is searched again.

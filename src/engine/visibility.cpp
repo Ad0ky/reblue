@@ -195,6 +195,8 @@ struct ShadowCull {
   float prediction[16] = {};
   bool hullTried = false, hullReady = false;
   bool lightRejected = false;
+  bool everOn = false;     // this place gave 60 agreeing frames once
+  u32 failsSinceFound = 0;
   bool sawWrite = false;   // the camera's view set a matrix, none agreed yet
   float firstWrite[16] = {};
   float lightScale = 1.0f; // world length to light-plane length, at most
@@ -515,6 +517,7 @@ void VerifyPrediction(const float actual[16]) {
     sh.sawWrite = false;
     if (++sh.agree == 60 && !sh.logged) {
       sh.logged = true;
+      sh.everOn = true;
       BD_INFO("[shadow-cull] 60 frames of agreement: on");
     }
     return;
@@ -525,12 +528,18 @@ void VerifyPrediction(const float actual[16]) {
     sh.sawWrite = true;
     return;
   }
+  // Only the scene's matrix is searched for: one centered on the camera's
+  // eye (5806a78-631dc50 learned a menu's identity matrix at +0x8c).
+  if (!EyeCentered(sh.camera, actual))
+    return;
   sh.verified = true;
   if (!sh.mode) {
     if (g.frame >= sh.nextSearchFrame && sh.searches < 20) {
       ++sh.searches;
       sh.nextSearchFrame = g.frame + 120;
       Search(sh, sh.camera, actual);
+      sh.everOn = false;
+      sh.failsSinceFound = 0;
       if (sh.mode)
         BD_INFO("[shadow-cull] the view's matrix is in the view object at "
                 "+{:#x}{} ({}{}): checking it for 60 frames",
@@ -569,6 +578,16 @@ void ViewEndMismatch(const float actual[16]) {
               : Close(now, actual, 2e-4f) ? "matches" : "differs too");
     }
     ++sh.failures;
+    // A place that has not given 60 agreeing frames in 300 differences is
+    // not the scene's matrix: search again.
+    if (++sh.failsSinceFound >= 300 && !sh.everOn) {
+      BD_INFO("[shadow-cull] +{:#x} never agreed for 60 frames: searching "
+              "again",
+              sh.offA);
+      sh.mode = 0;
+      sh.failsSinceFound = 0;
+      sh.nextSearchFrame = g.frame;
+    }
     sh.agree = 0;
     sh.logged = false;
   }
