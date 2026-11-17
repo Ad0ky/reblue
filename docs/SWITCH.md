@@ -1126,3 +1126,22 @@ uam (Mesa's GLSL front end and nv50 codegen) has no demote-to-helper, only
 discard, so a pixel dropped early could change the texture detail its quad
 neighbours compute from their derivatives at a cut-out's edge; the gradients
 would have to be taken before the test.
+
+Result (23:52-23:54, castle street, three windows): pixels kept, buildings'
+shader 99 %, characters' 100 %, the wind shader's foliage 36 % (482 Kpx, 6.0-6.3
+ms a frame). Only the foliage can gain from testing alpha first.
+
+`bd_deko3d_early_alpha` (2026-11-18, off by default):
+`tools/switch/deko3d/glsl_early_alpha.py` gives the pixel shaders in
+make_dk_shaders.py's EARLY_ALPHA_SHADERS (the foliage's, BEE9FB4516ADF0EF) a
+copy of their body that only returns whether the alpha test fails, behind
+REBLUE_EARLY_ALPHA, which plume defines with the setting (and the build's DKSH
+cache has those variants too). A 2x2 quad whose four pixels fail is discarded
+before the shader's work (fine derivatives of a 0/1 flag tell the quad's other
+three); any other quad runs the shader as before, so no kept pixel loses the
+neighbours of its texture derivatives (uam has no demote-to-helper). Without
+the define uam's code is byte for byte the same (14,848 bytes); with it 20,224:
+the alpha slice (the colour textures) is not shared with the rest, so kept
+pixels compute it twice. Gain = cut pixels in whole quads x the 64 % of the
+shader they skip, less the slice the others repeat: 1-2 ms of the foliage's 6
+expected if most cut pixels are in whole quads.

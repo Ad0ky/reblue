@@ -1,9 +1,9 @@
 diff --git a/plume_deko3d.cpp b/plume_deko3d.cpp
 new file mode 100644
-index 0000000..41fbe89
+index 0000000..4f77c32
 --- /dev/null
 +++ b/plume_deko3d.cpp
-@@ -0,0 +1,2185 @@
+@@ -0,0 +1,2196 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): device, memory, resources, shaders and pipelines. The command lists,
 +// the queue and the swapchain are in plume_deko3d_commands.cpp. docs/deko3d-renderer.md is the design; the facts about
@@ -1541,6 +1541,10 @@ index 0000000..41fbe89
 +        const bool boneRows = g_deko3dOptions.boneRowZero && shader->glsl.find("REBLUE_ROW(") != std::string::npos;
 +        if (boneRows)
 +            specKey = mixHash(specKey, "boneRowZero", 11);
++        const bool earlyAlpha =
++            g_deko3dOptions.earlyAlpha && shader->glsl.find("#ifdef REBLUE_EARLY_ALPHA") != std::string::npos;
++        if (earlyAlpha)
++            specKey = mixHash(specKey, "earlyAlpha", 10);
 +        {
 +            std::lock_guard<std::mutex> lock(shader->mutex);
 +            auto it = shader->known.find(specKey);
@@ -1564,6 +1568,13 @@ index 0000000..41fbe89
 +        // vertices of a warp all read the same constant address. Measures what the divergent constant reads cost; the
 +        // skinned models collapse. The text differs, so the variant compiles anew.
 +        bool patched = false;
++        if (earlyAlpha) {
++            const size_t eol = source.find('\n');
++            if (eol != std::string::npos) {
++                source.insert(eol + 1, "#define REBLUE_EARLY_ALPHA\n");
++                patched = true;
++            }
++        }
 +        if (boneRows) {
 +            const size_t eol = source.find('\n');
 +            if (eol != std::string::npos) {
@@ -2191,10 +2202,10 @@ index 0000000..41fbe89
 +};
 diff --git a/plume_deko3d.h b/plume_deko3d.h
 new file mode 100644
-index 0000000..81ab6cf
+index 0000000..7bd2f78
 --- /dev/null
 +++ b/plume_deko3d.h
-@@ -0,0 +1,779 @@
+@@ -0,0 +1,783 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): plume's render interface on deko3d, the Switch's own GPU API, for
 +// Renut's renderer (docs/deko3d-renderer.md). MIT, as plume. deko3d is zlib (fincs, devkitPro); the shaders are compiled
@@ -2950,6 +2961,10 @@ index 0000000..81ab6cf
 +        // glsl_bonerow.py): a bone row read past the end of the 4 KiB constant block without its range check, read as
 +        // zero by the GPU. Only when the vertex constants are bound with exactly 4096 bytes.
 +        bool boneRowZero = false;
++        // re:Blue (2026-11-17): REBLUE_EARLY_ALPHA defined in the pixel shaders that have it (make_dk_shaders.py's
++        // EARLY_ALPHA_SHADERS): a quad whose four pixels the alpha test cuts out is discarded before the shader's
++        // work (bd_deko3d_early_alpha).
++        bool earlyAlpha = false;
 +        // re:Blue (2026-11-12): GPU cost experiments, changing the picture, for measuring only (0 in play). Bits:
 +        // 1 the draws are not sent (their state still is), 2 every scissor is one pixel (no pixel work), 4 fragment
 +        // barriers do not wait (their cache invalidations stay), 8 every draw is cut to one primitive (3 vertices

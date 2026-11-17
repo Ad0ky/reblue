@@ -162,6 +162,12 @@ REXCVAR_DEFINE_BOOL(bd_deko3d_lean_barriers, false, "Switch",
                     "for the work before it but keeps the texture cache; the "
                     "transition that reads it later still drops the cache. "
                     "Read at start.");
+REXCVAR_DEFINE_BOOL(bd_deko3d_early_alpha, false, "Switch",
+                    "deko3d: the foliage's pixel shader tests alpha first, and "
+                    "a 2x2 block whose four pixels it cuts out stops there "
+                    "instead of running the whole shader (64 % of the "
+                    "foliage's pixels are cut out in the castle street). Every "
+                    "pixel kept computes what it did. Read at start.");
 REXCVAR_DEFINE_BOOL(bd_deko3d_diag_cycle, false, "Switch",
                     "deko3d GPU cost experiments, for measuring only (the "
                     "picture is wrong in their windows): every other 10 s GPU "
@@ -328,6 +334,7 @@ void ApplySwitchClocks() {
     options.depthOnlyVs = REXCVAR_GET(bd_deko3d_depth_only_vs);
     options.boneRowZero =
         REXCVAR_GET(bd_deko3d_bone_row_zero) && REXCVAR_GET(bd_deko3d_delta_constants);
+    options.earlyAlpha = REXCVAR_GET(bd_deko3d_early_alpha);
     options.diag = static_cast<unsigned>(REXCVAR_GET(bd_deko3d_diag));
     options.diagCycle = REXCVAR_GET(bd_deko3d_diag_cycle);
     if (options.diagCycle)
@@ -341,10 +348,10 @@ void ApplySwitchClocks() {
       options.compilePriority = 0x2C;
     }
     plume::Deko3DSetOptions(options);
-    BD_INFO("Switch: deko3d barriers: merged {}, lean {}; vertex declaration masks folded into the vertex shaders: {}; position-only vertex shaders for depth-only pipelines: {}; bone rows without range checks: {}{}",
+    BD_INFO("Switch: deko3d barriers: merged {}, lean {}; vertex declaration masks folded into the vertex shaders: {}; position-only vertex shaders for depth-only pipelines: {}; bone rows without range checks: {}; early alpha test (foliage): {}{}",
             options.mergeBarriers ? "on" : "off", options.leanBarriers ? "on" : "off",
             options.foldVsMasks ? "on" : "off", options.depthOnlyVs ? "on" : "off",
-            options.boneRowZero ? "on" : "off",
+            options.boneRowZero ? "on" : "off", options.earlyAlpha ? "on" : "off",
             options.diag ? " | GPU COST EXPERIMENT " + std::to_string(options.diag) +
                                " (bd_deko3d_diag) every other 10 s window: the picture is wrong in those"
                          : std::string());

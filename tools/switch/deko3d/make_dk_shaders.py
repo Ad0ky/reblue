@@ -32,6 +32,13 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from glsl_ifmerge import merge_ifs  # noqa: E402
 from glsl_bonerow import rewrite_bone_rows  # noqa: E402
+from glsl_early_alpha import add_early_alpha  # noqa: E402
+
+# Pixel shaders that get the early alpha test behind REBLUE_EARLY_ALPHA (glsl_early_alpha.py, plume's
+# bd_deko3d_early_alpha): the ones whose pixels are mostly cut out ([gpu-shaders] "pixels kept"). The wind
+# shader's foliage keeps 36 % in the castle street; the buildings' shader keeps 99 % and would only pay for the
+# extra test (2026-11-17).
+EARLY_ALPHA_SHADERS = {0xBEE9FB4516ADF0EF}
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -77,6 +84,10 @@ def variant_texts(glsl):
         for k in range(1, 1 << len(bits)):
             value = sum(b for i, b in enumerate(bits) if k >> i & 1)
             texts.append(glsl[:nl] + f'#define SPIRV_CROSS_CONSTANT_ID_0 {value}u\n' + glsl[nl:])
+    if '#ifdef REBLUE_EARLY_ALPHA' in glsl:
+        # plume puts its define right after #version, before the constants.
+        nl = glsl.index('\n') + 1
+        texts += [t[:nl] + '#define REBLUE_EARLY_ALPHA\n' + t[nl:] for t in list(texts)]
     return texts
 
 
@@ -258,6 +269,18 @@ def main():
             rows += n
             results[key] = (stage, glsl)
     print(f'deko3d: {rows} bone row reads as REBLUE_ROW')
+
+    # The early alpha test (glsl_early_alpha.py), only compiled in with REBLUE_EARLY_ALPHA defined.
+    early = []
+    for key, (stage, glsl) in list(results.items()):
+        if stage == 'frag' and key[0] == 'game' and key[1] in EARLY_ALPHA_SHADERS:
+            out = add_early_alpha(glsl)
+            if out is None:
+                print(f'deko3d: pixel shader {key[1]:016X} is not of the early alpha test\'s shape: left as it is')
+                continue
+            results[key] = (stage, out)
+            early.append(f'{key[1]:016X}')
+    print(f'deko3d: early alpha test (behind REBLUE_EARLY_ALPHA) in {len(early)} pixel shaders: {", ".join(early)}')
 
     raw = bytearray()
     game, host = [], []
