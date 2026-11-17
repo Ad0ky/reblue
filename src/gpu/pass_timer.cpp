@@ -89,6 +89,10 @@ struct ShaderSlot {
   // (queries 2i, 2i+1), so a segment's GPU time comes with the pixels and
   // vertices it shaded.
   std::unique_ptr<plume::RenderQueryPool> counters;
+  // And the samples that passed the depth, stencil and alpha tests (query i):
+  // against the pixel shader runs, the share a pixel shader computes for
+  // pixels that end up cut out or hidden (2026-11-17).
+  std::unique_ptr<plume::RenderQueryPool> samples;
   u32 used = 0;
   bool open = false;
   bool ready = false;
@@ -100,6 +104,7 @@ struct ShaderTotals {
   u64 draws = 0;
   u64 pixels = 0;   // pixel shader invocations
   u64 vertices = 0; // vertex shader invocations
+  u64 passed = 0;   // samples that passed the depth, stencil and alpha tests
   std::unordered_map<u64, u64> vsDraws;
   std::unordered_map<u32, double> targetNs;
 };
@@ -150,6 +155,8 @@ void ShaderStamp(plume::RenderCommandList *list, ShaderSlot &slot,
 #if defined(PLUME_DEKO3D)
   if (slot.counters)
     plume::Deko3DReportShaderCounters(list, slot.counters.get(), slot.used);
+  if (slot.samples)
+    plume::Deko3DReportSamplesPassed(list, slot.samples.get(), slot.used);
 #endif
   slot.segments.resize(slot.used + 1);
   slot.segments[slot.used] = segment;
@@ -418,13 +425,15 @@ void ReportShaders(double window_s) {
     // draw or per vertex.
     BD_INFO("[gpu-shaders]   {:5.2f} ms/frame {:4.1f}%  {:6.1f} draws/frame  "
             "{:7.1f} Kpx {:6.1f} Kvtx /frame  {:5.1f} us/draw {:5.2f} us/Kpx  "
-            "ps {:016x}  vs {:016x}{}  in {}",
+            "{:5.1f}% of the pixels kept  ps {:016x}  vs {:016x}{}  in {}",
             t.ns / frames / 1e6,
             g_shaderFrameNs > 0 ? 100.0 * t.ns / g_shaderFrameNs : 0.0,
             double(t.draws) / frames, double(t.pixels) / frames / 1e3,
             double(t.vertices) / frames / 1e3,
             t.draws ? t.ns / double(t.draws) / 1e3 : 0.0,
-            t.pixels ? t.ns / (double(t.pixels) / 1e3) / 1e3 : 0.0, hash, vs,
+            t.pixels ? t.ns / (double(t.pixels) / 1e3) / 1e3 : 0.0,
+            t.pixels ? 100.0 * double(t.passed) / double(t.pixels) : 0.0, hash,
+            vs,
             t.vsDraws.size() > 1
                 ? " (+" + std::to_string(t.vsDraws.size() - 1) + " more)"
                 : std::string(),
@@ -499,6 +508,14 @@ void CollectShaders(u32 slot_index) {
     const u64 a = c[2 * i + k], b = c[2 * (i + 1) + k];
     return b >= a ? b - a : 0;
   };
+  std::vector<u64> sp(last + 1, 0);
+#if defined(PLUME_DEKO3D)
+  if (slot.samples)
+    plume::Deko3DQueryCounterValues(slot.samples.get(), last + 1, sp.data());
+#endif
+  auto passed = [&](u32 i) {
+    return sp[i + 1] >= sp[i] ? sp[i + 1] - sp[i] : 0;
+  };
   for (u32 i = 0; i < last; ++i) {
     if (ts[i + 1] < ts[i])
       continue;
@@ -513,6 +530,7 @@ void CollectShaders(u32 slot_index) {
     t.draws += seg.draws;
     t.pixels += delta(i, 0);
     t.vertices += delta(i, 1);
+    t.passed += passed(i);
     t.vsDraws[seg.vs] += seg.draws;
     {
       BoolTotals &p = g_psBools[seg.ps];
@@ -756,7 +774,10 @@ void BeginFrame(plume::RenderDevice *device, plume::RenderCommandList *list,
     }
 #if defined(PLUME_DEKO3D)
     if (UsingDeko3D()) // counters only on deko3d
+    {
       shaders.counters = device->createQueryPool(2 * kMaxShaderStamps);
+      shaders.samples = device->createQueryPool(kMaxShaderStamps);
+    }
 #endif
   }
   shaders.used = 0;
@@ -881,6 +902,9 @@ void EndFrame(plume::RenderCommandList *list, u32 slot_index) {
     if (shaders.counters)
       plume::Deko3DReportShaderCounters(list, shaders.counters.get(),
                                         shaders.used);
+    if (shaders.samples)
+      plume::Deko3DReportSamplesPassed(list, shaders.samples.get(),
+                                       shaders.used);
 #endif
     shaders.open = false;
     shaders.ready = true;

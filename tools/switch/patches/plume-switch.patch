@@ -2191,10 +2191,10 @@ index 0000000..41fbe89
 +};
 diff --git a/plume_deko3d.h b/plume_deko3d.h
 new file mode 100644
-index 0000000..2b38bec
+index 0000000..81ab6cf
 --- /dev/null
 +++ b/plume_deko3d.h
-@@ -0,0 +1,777 @@
+@@ -0,0 +1,779 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): plume's render interface on deko3d, the Switch's own GPU API, for
 +// Renut's renderer (docs/deko3d-renderer.md). MIT, as plume. deko3d is zlib (fincs, devkitPro); the shaders are compiled
@@ -2870,6 +2870,8 @@ index 0000000..2b38bec
 +    // input vertices, input primitives, vertex shader invocations, clipper input primitives, clipper output
 +    // primitives, fragment shader invocations (Deko3DPrimitiveCounterCount).
 +    inline constexpr uint32_t Deko3DPrimitiveCounterCount = 6;
++    // re:Blue (2026-11-17): the samples that passed the depth, stencil and alpha tests, at report index.
++    void Deko3DReportSamplesPassed(RenderCommandList *commandList, const RenderQueryPool *queryPool, uint32_t index);
 +    void Deko3DReportPrimitiveCounters(RenderCommandList *commandList, const RenderQueryPool *queryPool, uint32_t index);
 +    // The raw counter values of the first 'count' queries (not timestamps).
 +    void Deko3DQueryCounterValues(const RenderQueryPool *queryPool, uint32_t count, uint64_t *out);
@@ -2974,10 +2976,10 @@ index 0000000..2b38bec
 +};
 diff --git a/plume_deko3d_commands.cpp b/plume_deko3d_commands.cpp
 new file mode 100644
-index 0000000..dd08fd3
+index 0000000..743fd6e
 --- /dev/null
 +++ b/plume_deko3d_commands.cpp
-@@ -0,0 +1,1471 @@
+@@ -0,0 +1,1481 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): command lists, the queue and the swapchain (plume_deko3d.cpp has the
 +// device). docs/deko3d-renderer.md section 4 maps each plume call to deko3d.
@@ -4098,6 +4100,16 @@ index 0000000..dd08fd3
 +        const DkGpuAddr base = dkMemBlockGetGpuAddr(pool->block) + uint64_t(index) * 32;
 +        dkCmdBufReportCounter(cl->cmd, DkCounter_FragmentShaderInvocations, base);
 +        dkCmdBufReportCounter(cl->cmd, DkCounter_VertexShaderInvocations, base + 16);
++    }
++
++    void Deko3DReportSamplesPassed(RenderCommandList *commandList, const RenderQueryPool *queryPool, uint32_t index) {
++        Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
++        const Deko3DQueryPool *pool = static_cast<const Deko3DQueryPool *>(queryPool);
++        if (!cl || !pool || !pool->block || index >= pool->results.size())
++            return;
++        cl->flushBarriers();
++        dkCmdBufReportCounter(cl->cmd, DkCounter_SamplesPassed,
++                              dkMemBlockGetGpuAddr(pool->block) + uint64_t(index) * 16);
 +    }
 +
 +    void Deko3DReportPrimitiveCounters(RenderCommandList *commandList, const RenderQueryPool *queryPool, uint32_t index) {

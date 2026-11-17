@@ -1116,3 +1116,13 @@ the triangles. Pixel work is half the GPU time; by shader (15:26, bd_gpu_profile
 2) the buildings' pixel shader 2.3 Mpx / 11.1 ms, the foliage 0.6 Mpx / 6.6
 ms (twice the buildings' cost a pixel), the characters 62 Kpx / 12.3 ms
 (vertex and triangle work).
+
+Pixels kept by pixel shader (same day): bd_gpu_profile = 2's `[gpu-shaders]`
+rows now end with the share of each pixel shader's runs whose pixels were
+kept (the hardware's samples passed against its pixel shader runs). The rest
+were computed and then cut out by the alpha test or rejected by a late depth
+test: the pixel work an earlier alpha test could save. Before building one:
+uam (Mesa's GLSL front end and nv50 codegen) has no demote-to-helper, only
+discard, so a pixel dropped early could change the texture detail its quad
+neighbours compute from their derivatives at a cut-out's edge; the gradients
+would have to be taken before the test.
