@@ -1070,3 +1070,26 @@ small shaders alike), and the street has ~4,300 draws: up to ~13 ms if that
 were per-draw cost rather than vertex work. `bd_debug_draw_cap = 3`
 (measurement, breaks the picture) keeps every draw's state, constants and
 binds but draws one triangle: the GPU time left is the per-draw cost.
+
+Per-draw cost again (same day, `bd_debug_draw_cap = 3`, castle street, the
+census on in both runs, so their frame rates do not count): GPU 37-41 ms a
+frame against 13-14 with one triangle a draw; the shadow map 5.7 against 0.5
+ms over ~1,300 draws, so a draw as such costs ~0.4 us (~2 ms for 4,300). The
+rest of the 13 ms is screen passes and the present.
+
+## Where the vertex time goes (2026-11-17)
+
+The 2026-11-12 split of the main pass (pixels 14-15 ms, vertex reads and
+triangles 8-10, per draw 3-4, the rest ~15-20 "vertex shading") left that
+last part a remainder, and reading the bones at element 0 (bd_toon_vs_env
+725 -> 598 instructions) changed nothing, so it is not the shaders'
+arithmetic. `bd_deko3d_diag_cycle = true` runs, every other 10 s window, the
+next of: 2 no pixel work; 128 rasterizer discard (the vertex work runs, no
+triangle is set up or filled); 128+64 that, with every vertex shader replaced
+by one that only reads the position (the game's main renamed and never
+called); 128+64+16 that, with the vertex buffers at stride 0; 8 one triangle
+a draw. Differences: pixels = off - 2; triangle setup and fill = 2 - 128;
+vertex shaders' own work = 128 - (128+64); vertex data reads = (128+64) -
+(128+64+16); per draw = 8. `[gpu-prims]` (every window, deko3d) adds the
+hardware counters per frame: vertices in, vertex shader runs, triangles in,
+into and out of clipping, pixel shader runs.

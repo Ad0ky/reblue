@@ -162,13 +162,23 @@ REXCVAR_DEFINE_BOOL(bd_deko3d_lean_barriers, false, "Switch",
                     "for the work before it but keeps the texture cache; the "
                     "transition that reads it later still drops the cache. "
                     "Read at start.");
+REXCVAR_DEFINE_BOOL(bd_deko3d_diag_cycle, false, "Switch",
+                    "deko3d GPU cost experiments, for measuring only (the "
+                    "picture is wrong in their windows): every other 10 s GPU "
+                    "report window runs the next of: no pixel work; no "
+                    "triangles set up (rasterizer discard); that and minimal "
+                    "vertex shaders; that and the vertex buffers at stride 0; "
+                    "one triangle a draw. [gpu-passes] and [gpu-prims] say "
+                    "which. Stand still for 2-3 minutes. Read at start.");
 REXCVAR_DEFINE_INT32(bd_deko3d_diag, 0, "Switch",
                      "deko3d GPU cost experiments, for measuring only: they "
                      "change or break the picture. Bits: 1 draws not sent, 2 "
                      "every scissor one pixel (no pixel work), 4 fragment "
                      "barriers do not wait, 8 every draw cut to one triangle, 16 "
                      "every vertex buffer at stride 0 (vertex shaders only), 32 "
-                     "every bone read of the vertex shaders reads bone 0. It runs every other 10 s GPU report "
+                     "every bone read of the vertex shaders reads bone 0, 64 every "
+                     "vertex shader only reads the position, 128 rasterizer "
+                     "discard. It runs every other 10 s GPU report "
                      "window ([gpu-passes] says which), so the screen shows "
                      "between them. 0 in play. Read at start.");
 #endif
@@ -319,6 +329,9 @@ void ApplySwitchClocks() {
     options.boneRowZero =
         REXCVAR_GET(bd_deko3d_bone_row_zero) && REXCVAR_GET(bd_deko3d_delta_constants);
     options.diag = static_cast<unsigned>(REXCVAR_GET(bd_deko3d_diag));
+    options.diagCycle = REXCVAR_GET(bd_deko3d_diag_cycle);
+    if (options.diagCycle)
+      options.diag = 2 | 8 | 16 | 64 | 128;
     // Four-core mode (from renut-nx): the uam compile thread on the system core when there is one, at 0x2C: below
     // the audio output (0x2A) and the Audio Worker (0x2B), above the XAudio engine threads moved there (0x2D). At
     // the 0x3B it had otherwise, an engine thread busy with the reverb after a load (switch_system_core_mixer = 1)

@@ -1,9 +1,9 @@
 diff --git a/plume_deko3d.cpp b/plume_deko3d.cpp
 new file mode 100644
-index 0000000..677bcf2
+index 0000000..41fbe89
 --- /dev/null
 +++ b/plume_deko3d.cpp
-@@ -0,0 +1,2168 @@
+@@ -0,0 +1,2185 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): device, memory, resources, shaders and pipelines. The command lists,
 +// the queue and the swapchain are in plume_deko3d_commands.cpp. docs/deko3d-renderer.md is the design; the facts about
@@ -1501,7 +1501,11 @@ index 0000000..677bcf2
 +        "SharedConstants_raw[19][3]", "SharedConstants_raw[20][0]", "SharedConstants_raw[20][1]"};
 +
 +    const DkShader *Deko3DDevice::loadVariant(const Deko3DShader *base, const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
-+                                              bool diagBones, const uint32_t *fold, int vertexMode) {
++                                              unsigned diagMode, const uint32_t *fold, int vertexMode) {
++        // re:Blue (2026-11-17): experiment 64 replaces the whole shader, so only vertex shaders that read a position.
++        if (diagMode == 64 && base->glsl.find("in_var_POSITION0") == std::string::npos)
++            diagMode = 0;
++        const bool diagBones = diagMode == 32;
 +        Deko3DShaderImpl *shader = const_cast<Deko3DShaderImpl *>(static_cast<const Deko3DShaderImpl *>(base));
 +        // The constants this shader has whose value differs from its default, by id.
 +        std::string defines;
@@ -1526,6 +1530,8 @@ index 0000000..677bcf2
 +            specKey = mixHash(specKey, fold, 7 * sizeof(uint32_t));
 +        if (diagBones)
 +            specKey = mixHash(specKey, "diagBones", 9);
++        if (diagMode == 64)
++            specKey = mixHash(specKey, "diagMinimalVs", 13);
 +        // vertexMode (depthOnlyVs): 1 a vertex shader (invariant position), 2 one for a depth-only pipeline (and the
 +        // outputs dropped).
 +        if (!g_deko3dOptions.depthOnlyVs || shader->glsl.find("gl_Position") == std::string::npos)
@@ -1603,6 +1609,16 @@ index 0000000..677bcf2
 +                    at += to.size();
 +                    patched = true;
 +                }
++            }
++        }
++        if (diagMode == 64) {
++            // re:Blue (2026-11-17): diag experiment 64: the game's main() renamed and never called, a new one that
++            // only reads the position (the compiler drops the rest): what the vertex shaders' own work costs.
++            const size_t at = source.find("void main()");
++            if (at != std::string::npos) {
++                source.replace(at, 11, "void reblue_diag_unused_main()");
++                source += "\nvoid main()\n{\n    gl_Position = vec4(in_var_POSITION0.xyz * 1e-6, 1.0);\n}\n";
++                patched = true;
 +            }
 +        }
 +        if (diagBones) {
@@ -1856,16 +1872,17 @@ index 0000000..677bcf2
 +            const DkShader *s = loadVariant(stages[i], own ? vsSpec.data() : ownPs ? psSpec.data() : desc.specConstants,
 +                                            own ? uint32_t(vsSpec.size()) : ownPs ? uint32_t(psSpec.size())
 +                                                                                  : desc.specConstantsCount,
-+                                            false, i == 0 && haveFold ? fold : nullptr, i == 0 ? (depthOnly ? 2 : 1) : 0);
++                                            0u, i == 0 && haveFold ? fold : nullptr, i == 0 ? (depthOnly ? 2 : 1) : 0);
 +            if (!s) {
 +                ok = false;
 +                continue;
 +            }
 +            // re:Blue (2026-11-12): experiment 32's vertex shader beside it, when it differs.
 +            const DkShader *d = s;
-+            if (i == 0 && (g_deko3dOptions.diag & 32)) {
++            if (i == 0 && (g_deko3dOptions.diag & (32 | 64))) {
 +                d = loadVariant(stages[i], own ? vsSpec.data() : desc.specConstants,
-+                                own ? uint32_t(vsSpec.size()) : desc.specConstantsCount, true, haveFold ? fold : nullptr,
++                                own ? uint32_t(vsSpec.size()) : desc.specConstantsCount,
++                                (g_deko3dOptions.diag & 64) ? 64u : 32u, haveFold ? fold : nullptr,
 +                                depthOnly ? 2 : 1);
 +                if (!d)
 +                    d = s;
@@ -2174,10 +2191,10 @@ index 0000000..677bcf2
 +};
 diff --git a/plume_deko3d.h b/plume_deko3d.h
 new file mode 100644
-index 0000000..7db8249
+index 0000000..2b38bec
 --- /dev/null
 +++ b/plume_deko3d.h
-@@ -0,0 +1,766 @@
+@@ -0,0 +1,777 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): plume's render interface on deko3d, the Switch's own GPU API, for
 +// Renut's renderer (docs/deko3d-renderer.md). MIT, as plume. deko3d is zlib (fincs, devkitPro); the shaders are compiled
@@ -2818,10 +2835,10 @@ index 0000000..7db8249
 +        void retire(const Deko3DImageAlloc &image, DkMemBlock block);
 +        void collectRetired();
 +        void noteSubmission(); // after a submission: a fence for its serial
-+        // re:Blue (2026-11-12): diagBones, the variant with bd_deko3d_diag experiment 32's text change.
++        // re:Blue (2026-11-12): diagMode, the variant with bd_deko3d_diag experiment 32's (or 64's) text change.
 +        // re:Blue (2026-11-14): fold, the vertex declaration masks (7 values, foldVsMasks) or null.
 +        const DkShader *loadVariant(const Deko3DShader *shader, const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
-+                                    bool diagBones = false, const uint32_t *fold = nullptr, int vertexMode = 0);
++                                    unsigned diagMode = 0, const uint32_t *fold = nullptr, int vertexMode = 0);
 +        bool compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log);
 +        bool loadCode(const std::vector<uint8_t> &dksh, DkShader &shader, const char *what);
 +        void compileWorker();
@@ -2849,6 +2866,11 @@ index 0000000..7db8249
 +    // invocations into 2*index+1 of a pool made by createQueryPool. reblue's
 +    // pass timer, to tell pixel cost from per-draw cost (2026-11-04).
 +    void Deko3DReportShaderCounters(RenderCommandList *commandList, const RenderQueryPool *queryPool, uint32_t index);
++    // re:Blue (2026-11-17): the primitive pipeline's counters at reports index..index+5 of a counter pool:
++    // input vertices, input primitives, vertex shader invocations, clipper input primitives, clipper output
++    // primitives, fragment shader invocations (Deko3DPrimitiveCounterCount).
++    inline constexpr uint32_t Deko3DPrimitiveCounterCount = 6;
++    void Deko3DReportPrimitiveCounters(RenderCommandList *commandList, const RenderQueryPool *queryPool, uint32_t index);
 +    // The raw counter values of the first 'count' queries (not timestamps).
 +    void Deko3DQueryCounterValues(const RenderQueryPool *queryPool, uint32_t count, uint64_t *out);
 +    // banjo-nx: the vertex fetch data of the next draws (storage binding 15 of the graphics stages): size bytes from
@@ -2936,20 +2958,26 @@ index 0000000..7db8249
 +        // Whether the experiments are on now: the renderer turns them on and off every other report window, so the
 +        // screen shows between the measured windows and one run gives both numbers.
 +        bool diagActive = false;
++        // re:Blue (2026-11-17): the experiment bits on in this window (the renderer sets it: all of diag or none,
++        // or with diagCycle one combination after another). 64: every vertex shader replaced by one that only
++        // reads the position (no skinning, no outputs); 128: rasterizer discard (the vertex work runs, no triangle
++        // is set up or filled).
++        unsigned diagNow = 0;
++        bool diagCycle = false;
 +    };
 +    void Deko3DSetOptions(const Deko3DOptions &options);
 +    // banjo-nx (2026-10-19, render-thread proposal 13): read inline (barriers() reads it per call).
 +    extern Deko3DOptions g_deko3dOptions;
 +    inline const Deko3DOptions &Deko3DGetOptions() { return g_deko3dOptions; }
 +    // re:Blue (2026-11-12): a bd_deko3d_diag experiment that is set and on in this window.
-+    inline bool Deko3DDiag(unsigned bit) { return (g_deko3dOptions.diag & bit) && g_deko3dOptions.diagActive; }
++    inline bool Deko3DDiag(unsigned bit) { return (g_deko3dOptions.diagNow & bit) != 0; }
 +};
 diff --git a/plume_deko3d_commands.cpp b/plume_deko3d_commands.cpp
 new file mode 100644
-index 0000000..dfccdbc
+index 0000000..dd08fd3
 --- /dev/null
 +++ b/plume_deko3d_commands.cpp
-@@ -0,0 +1,1447 @@
+@@ -0,0 +1,1471 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): command lists, the queue and the swapchain (plume_deko3d.cpp has the
 +// device). docs/deko3d-renderer.md section 4 maps each plume call to deko3d.
@@ -3428,7 +3456,7 @@ index 0000000..dfccdbc
 +        bump(GetDeko3DStats().pipelineBinds);
 +        // Shaders: rebound when any stage differs (absent stages are disabled by the bind).
 +        // re:Blue (2026-11-12): experiment 32's shaders in the windows it is on.
-+        const bool diagBones = p->hasDiag && Deko3DDiag(32);
++        const bool diagBones = p->hasDiag && (Deko3DDiag(32) || Deko3DDiag(64));  // re:Blue: 64 (2026-11-17) too
 +        const DkShader *const *want = diagBones ? p->diagStageShaders : p->stageShaders;  // banjo-nx: kept at creation
 +        if (want[0] != boundShaders[0] || want[1] != boundShaders[1] || want[2] != boundShaders[2]) {
 +            dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, diagBones ? p->diagShaders : p->shaders, p->shaderCount);
@@ -3438,7 +3466,11 @@ index 0000000..dfccdbc
 +            // A new program in a stage reads its constant buffers from the stage's bindings, which stay; nothing to
 +            // rebind.
 +        }
-+        if (p->stateHash != boundStateHash) {
++        // re:Blue (2026-11-17): diag experiment 128, rasterizer discard: the vertex work runs, no triangle is set
++        // up or filled. Its own state hash, so the state is bound again when the experiment turns on or off.
++        const bool diagDiscard = Deko3DDiag(128);
++        const uint64_t wantStateHash = diagDiscard ? p->stateHash ^ 0x9E3779B97F4A7C15ull : p->stateHash;
++        if (wantStateHash != boundStateHash) {
 +            bump(GetDeko3DStats().stateBinds);
 +            // banjo-nx (2026-10-19, CPU proposal 13): only the groups whose state differs from what is bound (a group
 +            // the GPU already holds is a redundant command). The stencil values and the depth bias are left as they
@@ -3450,7 +3482,13 @@ index 0000000..dfccdbc
 +                boundGroups[g] = p->groupHash[g];
 +                return true;
 +            };
-+            if (changed(0))
++            if (diagDiscard) {
++                DkRasterizerState discard = p->rasterizer;
++                discard.rasterizerEnable = 0;
++                dkCmdBufBindRasterizerState(cmd, &discard);
++                boundGroups[0] = ~p->groupHash[0];
++            }
++            else if (changed(0))
 +                dkCmdBufBindRasterizerState(cmd, &p->rasterizer);
 +            if (changed(1))
 +                dkCmdBufBindMultisampleState(cmd, &p->multisample);
@@ -3488,7 +3526,7 @@ index 0000000..dfccdbc
 +                else
 +                    dkCmdBufBindVtxBufferState(cmd, p->vtxBuffers, p->vtxBufferCount);
 +            }
-+            boundStateHash = p->stateHash;
++            boundStateHash = wantStateHash;
 +        }
 +    }
 +
@@ -4060,6 +4098,20 @@ index 0000000..dfccdbc
 +        const DkGpuAddr base = dkMemBlockGetGpuAddr(pool->block) + uint64_t(index) * 32;
 +        dkCmdBufReportCounter(cl->cmd, DkCounter_FragmentShaderInvocations, base);
 +        dkCmdBufReportCounter(cl->cmd, DkCounter_VertexShaderInvocations, base + 16);
++    }
++
++    void Deko3DReportPrimitiveCounters(RenderCommandList *commandList, const RenderQueryPool *queryPool, uint32_t index) {
++        Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
++        const Deko3DQueryPool *pool = static_cast<const Deko3DQueryPool *>(queryPool);
++        if (!cl || !pool || !pool->block || index + Deko3DPrimitiveCounterCount > pool->results.size())
++            return;
++        cl->flushBarriers();
++        static constexpr DkCounter kCounters[Deko3DPrimitiveCounterCount] = {
++            DkCounter_InputVertices, DkCounter_InputPrimitives, DkCounter_VertexShaderInvocations,
++            DkCounter_ClipperInputPrimitives, DkCounter_ClipperOutputPrimitives, DkCounter_FragmentShaderInvocations};
++        const DkGpuAddr base = dkMemBlockGetGpuAddr(pool->block) + uint64_t(index) * 16;
++        for (uint32_t i = 0; i < Deko3DPrimitiveCounterCount; i++)
++            dkCmdBufReportCounter(cl->cmd, kCounters[i], base + uint64_t(i) * 16);
 +    }
 +
 +    void Deko3DQueryCounterValues(const RenderQueryPool *queryPool, uint32_t count, uint64_t *out) {

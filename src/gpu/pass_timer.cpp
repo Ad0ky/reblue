@@ -43,6 +43,10 @@ struct Slot {
   bool ready = false; // EndFrame reached, results pending
   // Label of the segment that starts at timestamp i (i < used - 1).
   std::vector<std::string> labels;
+  // deko3d: the primitive counters at the frame's start (reports 0..5) and
+  // end (6..11), plume::Deko3DReportPrimitiveCounters.
+  std::unique_ptr<plume::RenderQueryPool> prims;
+  bool prims_written = false;
 };
 
 struct Totals {
@@ -536,6 +540,9 @@ double g_worst_frame_ns = 0;
 u64 g_frames = 0;
 u64 g_overflow = 0;
 std::chrono::steady_clock::time_point g_window_start{};
+// The primitive counters summed over the window's frames (Slot::prims).
+double g_prims[6] = {};
+u64 g_prim_frames = 0;
 
 const char *FormatName(plume::RenderFormat f) {
   switch (f) {
@@ -619,12 +626,28 @@ void Report(double window_s) {
 #if defined(PLUME_DEKO3D)
   // bd_deko3d_diag: the experiment runs every other window; this line says
   // which state the window just measured had, then the state flips.
-  if (plume::g_deko3dOptions.diag) {
+  // bd_deko3d_diag_cycle (2026-11-17): one combination after another, each
+  // after a window with none: 2 no pixels; 128 no triangles set up (rasterizer
+  // discard); 128+64 that and the vertex shaders only read the position;
+  // 128+64+16 that and the vertex buffers at stride 0; 8 one triangle a draw.
+  auto &o = plume::g_deko3dOptions;
+  if (o.diag) {
     experiment = std::string(" | GPU COST EXPERIMENT ") +
-                 std::to_string(plume::g_deko3dOptions.diag) +
-                 (plume::g_deko3dOptions.diagActive ? " ON in this window"
-                                                    : " off in this window");
-    plume::g_deko3dOptions.diagActive = !plume::g_deko3dOptions.diagActive;
+                 std::to_string(o.diagNow) +
+                 (o.diagNow ? " ON in this window" : " off in this window");
+    if (o.diagCycle) {
+      static constexpr unsigned kCycle[] = {2, 128, 128 | 64, 128 | 64 | 16, 8};
+      static u32 s_step = 0;
+      if (o.diagNow) {
+        o.diagNow = 0;
+      } else {
+        o.diagNow = kCycle[s_step % (sizeof(kCycle) / sizeof(kCycle[0]))];
+        ++s_step;
+      }
+    } else {
+      o.diagActive = !o.diagActive;
+      o.diagNow = o.diagActive ? o.diag : 0;
+    }
   }
 #endif
   BD_INFO("[gpu-passes] {:.1f} s, {} frames: GPU {:.1f} ms per frame (worst "
@@ -639,6 +662,22 @@ void Report(double window_s) {
             t.ns / frames / 1e6, g_frame_ns > 0 ? 100.0 * t.ns / g_frame_ns : 0.0,
             double(t.passes) / frames, label);
   }
+  if (g_prim_frames) {
+    const double f = double(g_prim_frames);
+    const double *p = g_prims;
+    BD_INFO("[gpu-prims] per frame: {:.0f} K vertices in, {:.0f} K vertex "
+            "shader runs ({:.2f} per vertex in), {:.0f} K triangles in, {:.0f} "
+            "K into clipping, {:.0f} K out of clipping ({:.0f}% of the "
+            "triangles in), {:.0f} K pixel shader runs ({:.1f} per triangle "
+            "out){}",
+            p[0] / f / 1e3, p[2] / f / 1e3, p[0] > 0 ? p[2] / p[0] : 0.0,
+            p[1] / f / 1e3, p[3] / f / 1e3, p[4] / f / 1e3,
+            p[1] > 0 ? 100.0 * p[4] / p[1] : 0.0, p[5] / f / 1e3,
+            p[4] > 0 ? p[5] / p[4] : 0.0, experiment);
+  }
+  for (double &v : g_prims)
+    v = 0;
+  g_prim_frames = 0;
   g_totals.clear();
   g_frame_ns = 0;
   g_worst_frame_ns = 0;
@@ -674,6 +713,16 @@ void BeginFrame(plume::RenderDevice *device, plume::RenderCommandList *list,
   slot.open = true;
   list->resetQueryPool(slot.pool.get(), 0, kMaxStamps);
   Stamp(list, slot, "start of frame (before the first target)");
+#if defined(PLUME_DEKO3D)
+  slot.prims_written = false;
+  if (UsingDeko3D()) {
+    if (!slot.prims)
+      slot.prims =
+          device->createQueryPool(2 * plume::Deko3DPrimitiveCounterCount);
+    if (slot.prims)
+      plume::Deko3DReportPrimitiveCounters(list, slot.prims.get(), 0);
+  }
+#endif
 
   VisSlot &vis = g_visSlots[slot_index];
   vis.ready = false;
@@ -806,6 +855,13 @@ void EndFrame(plume::RenderCommandList *list, u32 slot_index) {
     list->writeTimestamp(slot.pool.get(), i);
   slot.open = false;
   slot.ready = true;
+#if defined(PLUME_DEKO3D)
+  if (slot.prims) {
+    plume::Deko3DReportPrimitiveCounters(list, slot.prims.get(),
+                                         plume::Deko3DPrimitiveCounterCount);
+    slot.prims_written = true;
+  }
+#endif
 
 #if defined(PLUME_DEKO3D)
   VisSlot &vis = g_visSlots[slot_index];
@@ -860,6 +916,22 @@ void Collect(u32 slot_index) {
     ++t.passes;
   }
   const double frame_ns = double(end - start);
+#if defined(PLUME_DEKO3D)
+  if (slot.prims && slot.prims_written) {
+    constexpr u32 n = plume::Deko3DPrimitiveCounterCount;
+    u64 c[2 * n] = {};
+    plume::Deko3DQueryCounterValues(slot.prims.get(), 2 * n, c);
+    bool sane = true;
+    for (u32 i = 0; i < n; ++i)
+      sane = sane && c[n + i] >= c[i];
+    if (sane) {
+      for (u32 i = 0; i < n; ++i)
+        g_prims[i] += double(c[n + i] - c[i]);
+      ++g_prim_frames;
+    }
+    slot.prims_written = false;
+  }
+#endif
   // Dynamic resolution (bd_switch_dynamic_resolution): the frame's GPU time;
   // a new handheld height is applied where the game rebuilds its render
   // targets (applying it here let the game draw a frame at the new size into
