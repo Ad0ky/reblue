@@ -72,6 +72,16 @@ void Output::Init(rex::ui::Window *window) {
   g_render_size.store(FitInside(sw, sh), std::memory_order_relaxed);
 }
 
+namespace {
+// After a render size change, the presents during which a game viewport of
+// the old size inside a target of the new size makes the frame not shown.
+constexpr int kStaleWindow = 12;
+std::atomic<u64> g_previous_size{0};
+std::atomic<int> g_stale_presents{0};
+std::atomic<bool> g_stale_frame{false};
+std::atomic<u32> g_stale_held{0};
+} // namespace
+
 bool Output::Recompute() {
   const u64 current = g_render_size.load(std::memory_order_relaxed);
   if (!current)
@@ -86,6 +96,8 @@ bool Output::Recompute() {
   const u64 next = FitInside(sw, sh);
   if (!next || next == current)
     return false;
+  g_previous_size.store(current, std::memory_order_relaxed);
+  g_stale_presents.store(kStaleWindow, std::memory_order_relaxed);
   g_render_size.store(next, std::memory_order_relaxed);
   g_generation.fetch_add(1, std::memory_order_release);
   BD_INFO("[output-res] render rect -> {}x{}", u32(next >> 32), u32(next));
@@ -134,6 +146,48 @@ void Output::DiagPresented() {
     g_diag_frame.store(0, std::memory_order_relaxed);
     g_diag_frames.store(8, std::memory_order_relaxed);
   }
+}
+
+void Output::NoteViewport(u32 target_w, u32 target_h, u32 vp_w, u32 vp_h) {
+  if (DiagFrames() > 0 && (vp_w != target_w || vp_h != target_h))
+    BD_INFO("[dr-diag] game viewport {}x{} in a {}x{} target", vp_w, vp_h,
+            target_w, target_h);
+  if (g_stale_presents.load(std::memory_order_relaxed) <= 0)
+    return;
+  const u64 size = g_render_size.load(std::memory_order_relaxed);
+  const u64 previous = g_previous_size.load(std::memory_order_relaxed);
+  if (target_w != u32(size >> 32) || target_h != u32(size))
+    return;
+  if (vp_w != u32(previous >> 32) || vp_h != u32(previous))
+    return;
+  if (!g_stale_frame.exchange(true, std::memory_order_relaxed) &&
+      DiagFrames() > 0)
+    BD_INFO("[dr-diag] viewport {}x{} (the old size) in a {}x{} target", vp_w,
+            vp_h, target_w, target_h);
+}
+
+bool Output::TakeStaleFrame() {
+  const int left = g_stale_presents.load(std::memory_order_relaxed);
+  // The presented image is copied from the composite before the frame draws
+  // it again ([dr-diag] Materialize, then present), so it is the previous
+  // frame's: the present after a stale frame is not shown either.
+  static bool s_carry = false;
+  const bool drawn_stale =
+      g_stale_frame.exchange(false, std::memory_order_relaxed);
+  if (left <= 0) {
+    s_carry = false;
+    return false;
+  }
+  const bool stale = drawn_stale || s_carry;
+  s_carry = drawn_stale;
+  g_stale_presents.store(left - 1, std::memory_order_relaxed);
+  if (stale) {
+    g_stale_held.fetch_add(1, std::memory_order_relaxed);
+  } else if (const u32 held = g_stale_held.exchange(0)) {
+    BD_INFO("[output-res] {} frame(s) drawn at the old size were not shown",
+            held);
+  }
+  return stale;
 }
 
 u32 Output::Generation() {

@@ -974,3 +974,15 @@ be evicted between the draw and its turn there, and a later lookup would miss
 it (the green debug texture). ResolveGuestTexture took g_mirror_mutex for a
 map probe on every call; it now answers through a LookupCache kept equal to
 g_native_mirrors under that mutex (the physical buffers already did this).
+
+### Dynamic resolution: frames drawn at the old size (2026-11-17)
+
+After each change the picture sat in the top-left corner for a few frames.
+Every host target, copy and resolve was already at the new size ([dr-diag]),
+so the old size came from the game: the renderer's own screen size
+(0x1A38/0x1A3C, now written by the rebuild) and the draw lists built before
+the change, whose viewports keep the old size. The SetViewport hook reports
+each viewport with its target (Output::NoteViewport); for 12 presents after a
+change, a frame with a viewport of the old size inside a target of the new
+size is not shown, nor the present after it (the presented image is the
+previous frame's composite), and the last image stays on screen.

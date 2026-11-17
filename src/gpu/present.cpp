@@ -484,6 +484,12 @@ void Video::Present(GuestTexture *frontBuffer) {
       s_gen = gen;
       s_wait = 6;
     }
+    // A frame whose draws still used viewports of the old size (lists built
+    // before the change): the last image stays on screen instead.
+    if (Output::TakeStaleFrame()) {
+      AbandonFrame(s, lock);
+      return;
+    }
     if (s_wait > 0) {
       u32 rw = 0, rh = 0;
       if (Output::RenderSize(rw, rh) && (rt->width != rw || rt->height != rh)) {

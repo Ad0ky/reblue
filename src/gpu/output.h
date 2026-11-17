@@ -46,6 +46,14 @@ public:
   // find a target left at the other size). DiagPresented: once per present.
   static int DiagFrames();
   static void DiagPresented();
+  // Frames drawn at the old size after a render size change: the draw lists
+  // the game built before the change still set viewports of the old render
+  // size, now inside targets of the new one (the picture in the top-left
+  // corner for a few frames at each change, 2026-11-17). NoteViewport: each
+  // game viewport, with the size of its target; TakeStaleFrame: once per
+  // present, true when that frame had one (it is not shown).
+  static void NoteViewport(u32 target_w, u32 target_h, u32 vp_w, u32 vp_h);
+  static bool TakeStaleFrame();
 
   static bool RenderSize(u32 &w, u32 &h);
 

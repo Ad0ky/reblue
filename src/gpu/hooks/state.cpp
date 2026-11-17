@@ -19,6 +19,7 @@
 #include "core/logging.h"
 #include "cpu/hot_calls.h"
 #include "engine/visibility.h"
+#include "gpu/output.h"
 #include "gpu/occlusion_proxy.h"
 #include "gpu/constant_buffers.h"
 #include "gpu/d3d.h"
@@ -65,6 +66,8 @@ void D3DDevice_SetViewport_hook(
 
     s.dirtyStates.scissorRect =
         s.dirtyStates.scissorRect || s.dirtyStates.viewport;
+    if (const auto *rt = s.render_target)
+      bd::gpu::Output::NoteViewport(rt->width, rt->height, u32(fw), u32(fh));
   });
 
   if (pDevice) {
