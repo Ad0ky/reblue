@@ -1012,3 +1012,14 @@ HUD moved sideways and the picture changed height at each change. With
 dynamic resolution on, RenderAspect now gives the aspect of the configured
 size as rendered (960x536) at every size, so each size looks like the
 configured one.
+
+Controller ported from the Lost Odyssey port (same day, the user's request):
+`src/platform/switch/dynamic_resolution.h` is its `Controller` as it was. The
+GPU time is measured over half-second windows: two in a row over 92% of
+`bd_switch_dynamic_gpu_ms` step down (two rungs over 125%), at least 1 s after
+the last change; six in a row with the next height predicted under 80% step
+up, at least 3 s after it. Heights are multiples of 9 under the configured one,
+in rungs of 36, down to `bd_switch_dynamic_low_height`. Kept from before: with
+FSR (`bd_switch_fsr` >= 1) a change goes straight to either end, and the test
+mode (`bd_switch_dynamic_test_s`). This replaces the moving average and the
+95% / 2 s rule above.

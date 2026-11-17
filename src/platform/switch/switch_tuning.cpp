@@ -16,6 +16,7 @@
  * @license BSD 3-Clause, see LICENSE
  */
 #include "platform/switch_tuning.h"
+#include "platform/switch/dynamic_resolution.h"
 
 #include <switch.h>
 
@@ -73,7 +74,9 @@ REXCVAR_DEFINE_INT32(bd_switch_handheld_height, 540, "Switch",
 // whole), down when the GPU's time a frame stays over a budget, up when the next
 // step is predicted to fit. Each change rebuilds the game's render targets at
 // the next frame submit (the path a window resize takes on the PC), a short
-// hitch, so changes are at least 2 s apart.
+// hitch. Since 2026-11-17 the decisions are the Lost Odyssey port's controller
+// (platform/switch/dynamic_resolution.h): down at least 1 s after the last
+// change, up at least 3 s after it.
 REXCVAR_DEFINE_BOOL(bd_switch_dynamic_resolution, false, "Switch",
                     "Handheld only: the render height moves between "
                     "bd_switch_dynamic_low_height and bd_switch_handheld_height "
@@ -84,9 +87,11 @@ REXCVAR_DEFINE_INT32(bd_switch_dynamic_low_height, 432, "Switch",
                      "(432 = 768x432)")
     .range(288, 1080);
 REXCVAR_DEFINE_DOUBLE(bd_switch_dynamic_gpu_ms, 33.3, "Switch",
-                      "bd_switch_dynamic_resolution: the GPU time a frame (ms, "
-                      "a moving average) above which the height steps down; it "
-                      "steps up when the next height is predicted under 95% of it");
+                      "bd_switch_dynamic_resolution: the GPU time budget a frame "
+                      "(ms). Measured over half-second windows: down after two "
+                      "over 92% of it (two steps over 125%), up after six with "
+                      "the next height predicted under 80% (the Lost Odyssey "
+                      "controller)");
 REXCVAR_DEFINE_INT32(bd_switch_dynamic_test_s, 0, "Switch",
                      "bd_switch_dynamic_resolution test: alternate the highest "
                      "and lowest heights every N seconds whatever the load (0 off)")
@@ -382,75 +387,53 @@ bool SwitchDynamicResolutionFrame(double gpu_ms) {
   int high = REXCVAR_GET(bd_switch_handheld_height);
   if (high <= 0 || high >= 720)
     high = 720;
-  high -= high % 36;
-  int low = std::clamp(REXCVAR_GET(bd_switch_dynamic_low_height), 288, high);
-  low -= low % 36;
+  // Heights in multiples of 9: every size exactly 16:9 (540 -> 960x540).
+  high -= high % 9;
+  const u32 base = static_cast<u32>(high);
+  const u32 minimum = static_cast<u32>(
+      std::clamp(REXCVAR_GET(bd_switch_dynamic_low_height), 288, high));
   const double budget = REXCVAR_GET(bd_switch_dynamic_gpu_ms);
   const int test_s = REXCVAR_GET(bd_switch_dynamic_test_s);
 
   using Clock = std::chrono::steady_clock;
-  static Clock::time_point last_change{}, over_since{}, fit_since{};
-  static double ema = 0.0;
-  static bool settled = false;
-  const Clock::time_point now = Clock::now();
-  const auto seconds = [&](Clock::time_point t) {
-    return std::chrono::duration<double>(now - t).count();
-  };
+  static const Clock::time_point start = Clock::now();
+  const u64 now = static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start)
+          .count());
+  static u64 busy_total = 0;
+  busy_total += static_cast<u64>(gpu_ms * 1e6);
+  static dynamic_resolution::Controller controller;
+
   int cur = g_dynamic_height.load(std::memory_order_relaxed);
   if (cur <= 0)
     cur = high;
-  if (!settled) {
-    settled = true;
-    last_change = now;
-    ema = gpu_ms;
-  }
-  ema = ema * 0.9 + gpu_ms * 0.1;
-
   int next = cur;
   if (test_s > 0) {
-    if (seconds(last_change) >= test_s)
-      next = cur == high ? low : high;
-  } else if (seconds(last_change) >= 2.0) {
-    // Down: a whole second over the budget.
-    if (ema > budget && cur > low) {
-      if (over_since == Clock::time_point{})
-        over_since = now;
-      if (seconds(over_since) >= 1.0)
-        next = cur - 36;
-    } else {
-      over_since = {};
+    // Test mode: the two ends every test_s seconds, whatever the load.
+    static u64 last_test = now;
+    if (now - last_test >= u64(test_s) * 1'000'000'000ull) {
+      last_test = now;
+      next = cur == high ? int(dynamic_resolution::Floor(base, minimum)) : high;
     }
-    // Up: the next height predicted under 95% of the budget for 2 s (the
-    // pixel ratio scales the whole GPU time, which overstates it: cautious).
-    const int up = REXCVAR_GET(bd_switch_fsr) >= 1 ? high : std::min(cur + 36, high);
-    // FSR's extra cost (measured ~4.8 ms over the bilinear present) goes away
-    // at the configured height (bd_switch_fsr 1).
-    const double fsr_extra =
-        (REXCVAR_GET(bd_switch_fsr) == 1 && cur < high && up == high) ? 4.8 : 0.0;
-    const double predicted = std::max(0.0, ema - fsr_extra) *
-                             (double(up) * double(up)) / (double(cur) * double(cur));
-    if (next == cur && up != cur && predicted < budget * 0.95) {
-      if (fit_since == Clock::time_point{})
-        fit_since = now;
-      if (seconds(fit_since) >= 2.0)
-        next = up;
-    } else {
-      fit_since = {};
+  } else {
+    bool changed = false;
+    next = int(controller.Update(now, busy_total, base, minimum, budget,
+                                 changed));
+    // With FSR (bd_switch_fsr >= 1) the steps between cost more than they
+    // save (FSR's ~4.8 ms over the bilinear present against ~2.5 ms for a
+    // step), so the height goes straight to either end.
+    if (changed && REXCVAR_GET(bd_switch_fsr) >= 1 && next != cur) {
+      next = next < cur ? int(controller.minimum) : high;
+      controller.height = static_cast<uint32_t>(next);
     }
   }
-  // With FSR (bd_switch_fsr >= 1) the steps between cost more than they save
-  // (FSR's ~4.8 ms over the bilinear present against ~2.5 ms for a step), so
-  // the height goes straight to either end.
-  if (next != cur && test_s == 0 && REXCVAR_GET(bd_switch_fsr) >= 1)
-    next = next < cur ? low : high;
   if (next == cur)
     return false;
-  BD_INFO("[dynres] render height {} -> {} (GPU {:.1f} ms a frame, budget {:.1f}{})",
-          cur, next, ema, budget, test_s > 0 ? ", test mode" : "");
+  BD_INFO("[dynres] render height {} -> {} (GPU {:.1f} ms a frame over the "
+          "last half second, budget {:.1f}{})",
+          cur, next, test_s > 0 ? gpu_ms : controller.lastBusyMs, budget,
+          test_s > 0 ? ", test mode" : "");
   g_dynamic_height.store(next, std::memory_order_relaxed);
-  last_change = now;
-  over_since = {};
-  fit_since = {};
   return true;
 }
 
