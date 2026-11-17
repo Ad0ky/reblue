@@ -54,6 +54,9 @@ public:
   // present, true when that frame had one (it is not shown).
   static void NoteViewport(u32 target_w, u32 target_h, u32 vp_w, u32 vp_h);
   static bool TakeStaleFrame();
+  // Marks the frame being drawn as not to be shown, within the presents
+  // after a render size change; false outside them.
+  static bool MarkStaleFrame();
 
   static bool RenderSize(u32 &w, u32 &h);
 

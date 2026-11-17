@@ -181,18 +181,6 @@ void RebuildForOutputSize(rex::CallFrame &frame, u8 *base, u32 w, u32 h) {
     return;
 
   WriteGuestOutputDims(w, h);
-  // The renderer's own screen size (0x1A38/0x1A3C), which bdCameraViewInit
-  // below, bdFrameSubmitAndDebugHUD and ~20 other functions read: set once at
-  // its creation (bdOutputResScreenDimsHook), it stayed at the first render
-  // size, so after a dynamic resolution change the camera view and the frame
-  // submit worked at the old size inside targets of the new one (the picture
-  // shrunk into the top-left corner; [dr-diag], 2026-11-17: every target,
-  // copy and resolve was already at the new size).
-  {
-    bd::engine::VisualRender visual(render);
-    visual.SetScreenW(static_cast<f32>(w));
-    visual.SetScreenH(static_cast<f32>(h));
-  }
   for (const u32 screen : kVisualRenderScreens)
     CreateDynamicTexture(frame, base, render + screen, w, h, 1, kScreenFormat);
   CreateDynamicTexture(frame, base, kCompositeScreenEA, w, h, 1,

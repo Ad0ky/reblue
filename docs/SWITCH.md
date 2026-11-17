@@ -986,3 +986,13 @@ each viewport with its target (Output::NoteViewport); for 12 presents after a
 change, a frame with a viewport of the old size inside a target of the new
 size is not shown, nor the present after it (the presented image is the
 previous frame's composite), and the last image stays on screen.
+
+Correction (same day, video at 30 fps): the corner frame was one frame per
+change, and no game viewport differed from its target. The new targets are
+seeded from the fullscreen chain head with a 1:1 copy, and right after a
+change that head is of another size (the old render size, or a 1280x720 game
+texture), so the old-size picture landed in the top-left corner under the
+blended composite. During the presents after a change, a seed of another
+size is skipped and the frame is not shown. Writing the renderer's screen
+size at each change was reverted: the game's 2D layout (the dialog box text
+clip) expects the size from the renderer's creation.

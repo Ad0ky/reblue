@@ -166,6 +166,13 @@ void Output::NoteViewport(u32 target_w, u32 target_h, u32 vp_w, u32 vp_h) {
             vp_h, target_w, target_h);
 }
 
+bool Output::MarkStaleFrame() {
+  if (g_stale_presents.load(std::memory_order_relaxed) <= 0)
+    return false;
+  g_stale_frame.store(true, std::memory_order_relaxed);
+  return true;
+}
+
 bool Output::TakeStaleFrame() {
   const int left = g_stale_presents.load(std::memory_order_relaxed);
   // The presented image is copied from the composite before the frame draws
@@ -184,7 +191,7 @@ bool Output::TakeStaleFrame() {
   if (stale) {
     g_stale_held.fetch_add(1, std::memory_order_relaxed);
   } else if (const u32 held = g_stale_held.exchange(0)) {
-    BD_INFO("[output-res] {} frame(s) drawn at the old size were not shown",
+    BD_INFO("[output-res] {} frame(s) drawn with old-size content were not shown",
             held);
   }
   return stale;
