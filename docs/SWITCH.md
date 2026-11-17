@@ -1093,3 +1093,26 @@ vertex shaders' own work = 128 - (128+64); vertex data reads = (128+64) -
 (128+64+16); per draw = 8. `[gpu-prims]` (every window, deko3d) adds the
 hardware counters per frame: vertices in, vertex shader runs, triangles in,
 into and out of clipping, pixel shader runs.
+
+Result (2026-11-17 19:54-19:58, castle street standing still, two rounds,
+the windows agree to 0.1 ms): normal 44.4-44.8 ms a frame; no pixel work
+22.4; rasterizer discard 16.6; + minimal vertex shaders 6.3; + stride 0 5.6;
+one triangle a draw 8.7 (its first triangles are large: 7.7 M pixel shader
+runs). So:
+
+| part | ms a frame |
+|---|---|
+| pixel work (fine raster, pixel shaders, blending) | ~22.2 |
+| vertex shaders' own work | ~10.3 |
+| triangle setup, clipping, culling, coarse raster | ~5.8 |
+| draws as such, screen passes, present | ~5.6 |
+| vertex data reads | ~0.7 |
+
+[gpu-prims] per frame: 1.38 M vertices in, 1.10 M vertex shader runs (0.80
+a vertex in), 1.13 M triangles in, 1.06 M out of clipping (93-94 %), 10.2 M
+pixel shader runs (~9.7 a visible triangle). The vertex data reads, blamed
+for 8-10 ms on 2026-11-12, are under 1 ms: that run's stride 0 also removed
+the triangles. Pixel work is half the GPU time; by shader (15:26, bd_gpu_profile
+2) the buildings' pixel shader 2.3 Mpx / 11.1 ms, the foliage 0.6 Mpx / 6.6
+ms (twice the buildings' cost a pixel), the characters 62 Kpx / 12.3 ms
+(vertex and triangle work).
