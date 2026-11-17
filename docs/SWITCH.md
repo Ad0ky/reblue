@@ -1054,3 +1054,19 @@ bones (a hash of the vertex constants from register 60 on) already drawn in
 the same frame, in all and by vertex shader. That is the most a "skin once a
 frame, reuse in the other passes" change could save of the skinning, before
 deciding to build one.
+
+Census result (castle street, 15:25-15:26): 1,500-2,300 draws and 580-850
+Kvtx a frame read past register 60, nearly all the street's vertices, so
+"skinned" by that test is too wide; 14-17 % repeated. The vertex shader rows
+say more: `bd_toon_vs_env` (characters in colour) 351 Kvtx, 1,269 draws, 12.2
+ms with its pixels, and `bd_shadownull_vs_env` 351 Kvtx, 1,196 draws, 3.6 ms:
+the same characters once more, depth or shadow only. Skinning them once would
+remove at most part of those 3.6 ms (the shadownull pass would still
+transform), less the compute pass that skins: ~2-3 ms of ~48, for the largest
+change to the shader pipeline yet. Not done.
+
+Every row costs about 3 us a draw for ~290 vertices (shadownull, normal,
+small shaders alike), and the street has ~4,300 draws: up to ~13 ms if that
+were per-draw cost rather than vertex work. `bd_debug_draw_cap = 3`
+(measurement, breaks the picture) keeps every draw's state, constants and
+binds but draws one triangle: the GPU time left is the per-draw cost.

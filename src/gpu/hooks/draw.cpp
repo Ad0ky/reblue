@@ -17,6 +17,7 @@
 #include <optional>
 #include <vector>
 
+#include <rex/cvar.h>
 #include <rex/graphics/xenos.h>
 #include <rex/hook.h>
 #include <rex/runtime.h>
@@ -40,6 +41,11 @@
 namespace {
 
 namespace xe = rex::graphics::xenos;
+
+REXCVAR_DEFINE_INT32(bd_debug_draw_cap, 0, "Switch",
+                     "Measurement, breaks the picture: each game draw draws "
+                     "at most this many vertices (3: one triangle), keeping "
+                     "all its state; the GPU time left is the per-draw cost");
 
 struct DrawArgs {
   bool indexed = false;
@@ -91,8 +97,9 @@ struct DrawCapture {
 };
 
 void DispatchDraw(u32 device_guest, u32 primitive_type, const char *name,
-                  const DrawArgs &args = {},
+                  const DrawArgs &game_args = {},
                   const DrawCapture *pre = nullptr) {
+  DrawArgs args = game_args;
 #if defined(REXGLUE_ENABLE_PROFILING)
   // Per-draw pass/shader attribution, only formatted while a profiler is
   // connected (TRACY_ON_DEMAND).
@@ -145,6 +152,15 @@ void DispatchDraw(u32 device_guest, u32 primitive_type, const char *name,
   auto *cmd_list = s.command_list;
   if (!cmd_list)
     return;
+
+  // bd_debug_draw_cap (measurement, breaks the picture): every draw keeps its
+  // state, constants and binds but draws at most this many vertices, so the
+  // GPU time left is the per-draw cost without the vertex and pixel work.
+  static const u32 s_draw_cap = static_cast<u32>(
+      std::max(0, REXCVAR_GET(bd_debug_draw_cap)));
+  if (s_draw_cap && primitive_type != 13 &&
+      args.vertexOrIndexCount > s_draw_cap)
+    args.vertexOrIndexCount = s_draw_cap;
 
   if (primitive_type == 13) {
     u32 quads = args.vertexOrIndexCount / 4;
