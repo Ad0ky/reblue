@@ -41,6 +41,11 @@ public:
   static void RequestRecompute();
   static bool ApplyRequestedRecompute();
   static u32 Generation();
+  // bd_switch_dynamic_diag: frames left to log after a render size change
+  // ("[dr-diag]": every target bind, surface copy and the presented image, to
+  // find a target left at the other size). DiagPresented: once per present.
+  static int DiagFrames();
+  static void DiagPresented();
 
   static bool RenderSize(u32 &w, u32 &h);
 

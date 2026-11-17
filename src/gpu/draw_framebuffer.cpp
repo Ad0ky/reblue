@@ -9,6 +9,7 @@
  *            See LICENSE file in the project root for full license text.
  */
 #include "gpu/frame.h"
+#include "gpu/output.h"
 
 #include <mutex>
 #include <utility>
@@ -232,6 +233,12 @@ bool Video::BindDrawFramebufferLocked(bool color_clear_follows) {
   s.dirtyStates.viewport = true;
   s.dirtyStates.scissorRect = true;
   Video::FlushViewport();
+  if (Output::DiagFrames() > 0)
+    BD_INFO("[dr-diag] bind rt {:08X} {}x{} ds {:08X} {}x{} viewport {}x{} at "
+            "{},{}",
+            rt ? rt->selfVa : 0, rt ? rt->width : 0, rt ? rt->height : 0,
+            ds ? ds->selfVa : 0, ds ? ds->width : 0, ds ? ds->height : 0,
+            s.viewport.width, s.viewport.height, s.viewport.x, s.viewport.y);
   if (discard_rt && msaa_rt && !color_clear_follows) {
     s.command_list->clearColor(0, ArgbToRenderColor(0));
   }

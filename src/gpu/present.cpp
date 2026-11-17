@@ -325,6 +325,10 @@ void RecordPresentPass(VideoState &s, GuestTexture *rt,
   const u32 swap_w = s.swap_chain->getWidth();
   const u32 swap_h = s.swap_chain->getHeight();
   const u32 gamma_src_desc = rt->descriptorIndex;
+  if (Output::DiagFrames() > 0)
+    BD_INFO("[dr-diag] present {:08X} {}x{}", rt->selfVa, rt->width,
+            rt->height);
+  Output::DiagPresented();
 
   s.command_list->barriers(plume::RenderBarrierStage::GRAPHICS,
                            plume::RenderTextureBarrier(

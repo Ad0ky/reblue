@@ -9,6 +9,7 @@
  *            See LICENSE file in the project root for full license text.
  */
 #include "gpu/frame.h"
+#include "gpu/output.h"
 
 #include <atomic>
 #include <cmath>
@@ -65,6 +66,10 @@ bool CopySurfaceToTextureLocked(VideoState &s, GuestTexture *src,
   if (!dst || !dst->texture || !src || !src->texture || src == dst) {
     return false;
   }
+  if (Output::DiagFrames() > 0)
+    BD_INFO("[dr-diag] copy {:08X} {}x{} -> {:08X} {}x{} ({})", src->selfVa,
+            src->width, src->height, dst->selfVa, dst->width, dst->height,
+            reason);
   if (!s.ready)
     return false;
   if (dst->sampleCount != plume::RenderSampleCount::COUNT_1) {
@@ -405,6 +410,10 @@ void Video::ResolveRtToTexture(GuestTexture *dst) {
   GuestTexture *src = dst->sourceSurface;
   if (!src || src == dst || !src->texture)
     return;
+  if (Output::DiagFrames() > 0)
+    BD_INFO("[dr-diag] resolve {:08X} {}x{} -> {:08X} {}x{}{}", src->selfVa,
+            src->width, src->height, dst->selfVa, dst->width, dst->height,
+            CanAliasResolveLocked(src, dst) ? " (aliased)" : "");
 
   if (CanAliasResolveLocked(src, dst)) {
     s.last_resolved_dst = dst;

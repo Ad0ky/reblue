@@ -8,6 +8,7 @@
  * @license   BSD 3-Clause License
  *            See LICENSE file in the project root for full license text.
  */
+#include <rex/cvar.h>
 #include "gpu/output.h"
 
 #include <algorithm>
@@ -21,6 +22,12 @@
 #include "gpu/device.h"
 #include "gpu/settings.h"
 #include "platform/switch_tuning.h"
+
+
+REXCVAR_DEFINE_BOOL(bd_switch_dynamic_diag, false, "Switch",
+                    "Log every render target bind, surface copy and presented "
+                    "image for 8 frames after each render size change "
+                    "([dr-diag]), to find what stays at the other size.");
 
 namespace bd::gpu {
 
@@ -97,6 +104,36 @@ bool Output::ApplyRequestedRecompute() {
   if (!g_recompute_requested.exchange(false, std::memory_order_acq_rel))
     return false;
   return Recompute();
+}
+
+namespace {
+std::atomic<int> g_diag_frames{0};
+std::atomic<u32> g_diag_generation{0};
+std::atomic<u32> g_diag_frame{0};
+} // namespace
+
+int Output::DiagFrames() { return g_diag_frames.load(std::memory_order_relaxed); }
+
+void Output::DiagPresented() {
+  static const bool on = REXCVAR_GET(bd_switch_dynamic_diag);
+  if (!on)
+    return;
+  const u32 gen = Generation();
+  const int left = g_diag_frames.load(std::memory_order_relaxed);
+  if (left > 0) {
+    BD_INFO("[dr-diag] ---- end of frame {} after the change ----",
+            g_diag_frame.fetch_add(1, std::memory_order_relaxed));
+    g_diag_frames.store(left - 1, std::memory_order_relaxed);
+  }
+  if (gen != g_diag_generation.exchange(gen, std::memory_order_relaxed)) {
+    u32 w = 0, h = 0;
+    RenderSize(w, h);
+    BD_INFO("[dr-diag] ==== render size {}x{} (generation {}): logging 8 "
+            "frames ====",
+            w, h, gen);
+    g_diag_frame.store(0, std::memory_order_relaxed);
+    g_diag_frames.store(8, std::memory_order_relaxed);
+  }
 }
 
 u32 Output::Generation() {
