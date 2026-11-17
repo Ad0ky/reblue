@@ -145,21 +145,19 @@ void SeedFreshColorTarget(VideoState &s, GuestTexture *rt, bool full_screen) {
     seed_src = seed_src->sourceSurface;
   }
   // Dynamic resolution: right after a render size change the chain head can
-  // be a target of the old render size, and the new target got the old-size
-  // picture in its top-left corner, under the blended composite (one frame
-  // at each change, video of 2026-11-17). Not seeded from the old size: the
-  // frame is not shown instead and the last image stays on screen. Seeds from
-  // other sizes (the game's 1280x720 textures, stretched) are normal and stay.
+  // be a target of the old render size (the old-size picture in the top-left
+  // corner for one frame at each change, video of 2026-11-17): that frame is
+  // not shown (MarkStaleFrame). The seed is still made (the copy stretches it
+  // to the new size): left unseeded, the target came out black and the black
+  // carried into the next frames' seeds, a black flash at each change
+  // (2026-11-17, second run).
   if (seed_src &&
       (seed_src->width != rt->width || seed_src->height != rt->height) &&
       Output::IsPreviousRenderSize(seed_src->width, seed_src->height) &&
-      Output::MarkStaleFrame()) {
-    if (Output::DiagFrames() > 0)
-      BD_INFO("[dr-diag] seed {:08X} {}x{} -> {:08X} {}x{} skipped (size)",
-              seed_src->selfVa, seed_src->width, seed_src->height, rt->selfVa,
-              rt->width, rt->height);
-    seed_src = nullptr;
-  }
+      Output::MarkStaleFrame() && Output::DiagFrames() > 0)
+    BD_INFO("[dr-diag] seed {:08X} {}x{} -> {:08X} {}x{} of the old size",
+            seed_src->selfVa, seed_src->width, seed_src->height, rt->selfVa,
+            rt->width, rt->height);
   if (seed_src &&
       CopySurfaceToTextureLocked(s, seed_src, rt, "CompositeChainSeed")) {
     if (rt->layout != plume::RenderTextureLayout::COLOR_WRITE) {

@@ -1023,3 +1023,15 @@ in rungs of 36, down to `bd_switch_dynamic_low_height`. Kept from before: with
 FSR (`bd_switch_fsr` >= 1) a change goes straight to either end, and the test
 mode (`bd_switch_dynamic_test_s`). This replaces the moving average and the
 95% / 2 s rule above.
+
+Black flash at each change (same day, after the Lost Odyssey controller): the
+seed of the old size was skipped, so the composite target started undefined
+(black) and the next frames seeded from it. The seed is made again (the copy
+stretches it to the new size) and the frame is still not shown.
+
+renut-nx (ChanseyIsTheBest/renut-nx, GPL: ideas only) does it host-side:
+the game always draws at its own 720 and the host scales the targets by a
+"scale code" whose heights the shaders read from a constant. A change is the
+same render-target switch its menus make: the game is never told, nothing is
+rebuilt by the game, each code's targets are retired and built again lazily
+at their next use. That is the Lost Odyssey model too.
