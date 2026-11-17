@@ -14,6 +14,7 @@ set(reblue_backend_only
     gpu/imgui_overlay_drawer.cpp
     gpu/occlusion.cpp
     gpu/occlusion_proxy.cpp
+    gpu/skin_census.cpp
     gpu/pipeline/pipeline_cache.cpp
     gpu/present.cpp
     gpu/resolve.cpp

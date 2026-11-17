@@ -31,6 +31,7 @@
 #include "gpu/d3d.h"
 #include "gpu/device.h"
 #include "gpu/format.h"
+#include "gpu/skin_census.h"
 #include "gpu/host_resource_heap.h"
 #include "gpu/output.h"
 #include "gpu/render_queue.h"
@@ -256,6 +257,10 @@ inline u32 Align16(u32 v) { return (v + 15u) & ~15u; }
 // queued for the render thread.
 void IssueDraw(u32 device_guest, u32 primitive_type, const char *name,
                DrawArgs args, const UpVertices *up = nullptr) {
+  if (bd::gpu::skin_census::Enabled())
+    bd::gpu::skin_census::NoteDraw(
+        device_guest, bd::gpu::Front().vs, args.vertexOrIndexCount,
+        args.baseVertexIndex, args.startIndex, args.startVertex, args.indexed);
   if (!bd::gpu::rq::Threaded()) {
     if (up) {
       args.is_up = UploadAndBindUpVertices(primitive_type, up->va, up->count,

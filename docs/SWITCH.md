@@ -1035,3 +1035,22 @@ the game always draws at its own 720 and the host scales the targets by a
 same render-target switch its menus make: the game is never told, nothing is
 rebuilt by the game, each code's targets are retired and built again lazily
 at their next use. That is the Lost Odyssey model too.
+
+Verdict (same day, castle street in test mode): the GPU time measured at
+768x432 was 48.4 ms a frame, at 960x540 46.6-50.4 ms: 36 % fewer pixels save
+at most ~2 ms, the frame rate is 20 fps at both. The street's GPU time is
+vertex and geometry work, not pixels (as renut-nx found for its city). A
+change also still showed two black frames at a change up and about ten
+frames of garbage during a loading screen (new targets shown before they were
+drawn). Left in as experimental, off by default (README).
+
+## Geometry cost: skinned meshes drawn more than once (2026-11-17)
+
+`bd_skin_census = true` (Draw Thread, a few microseconds a skinned draw): every
+10 s a `[skin-census]` line with the skinned draws a frame (vertex shaders
+that read past float register 60, exMatrix) and how many of their vertices
+belong to a draw of the same mesh (streams, indices, range) with the same
+bones (a hash of the vertex constants from register 60 on) already drawn in
+the same frame, in all and by vertex shader. That is the most a "skin once a
+frame, reuse in the other passes" change could save of the skinning, before
+deciding to build one.

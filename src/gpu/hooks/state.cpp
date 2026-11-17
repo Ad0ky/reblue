@@ -20,6 +20,7 @@
 #include "cpu/hot_calls.h"
 #include "engine/visibility.h"
 #include "gpu/output.h"
+#include "gpu/skin_census.h"
 #include "gpu/occlusion_proxy.h"
 #include "gpu/constant_buffers.h"
 #include "gpu/d3d.h"
@@ -236,6 +237,8 @@ void D3DDevice_SetTexture_hook(u32 /*device*/, u32 sampler, u32 texture_guest) {
 
 void D3DDevice_SetStreamSource_hook(u32 /*device*/, u32 stream,
                                     u32 buffer_guest, u32 offset, u32 stride) {
+  if (bd::gpu::skin_census::Enabled())
+    bd::gpu::skin_census::NoteStream(stream, buffer_guest, offset, stride);
   auto *buf =
       bd::gpu::HostResourceHeap::FromGuest<bd::gpu::GuestBuffer>(buffer_guest);
   // Physical VBs wrap an engine-owned D3DVertexBuffer struct never
@@ -260,6 +263,8 @@ void D3DDevice_SetStreamSource_hook(u32 /*device*/, u32 stream,
 }
 
 void D3DDevice_SetIndices_hook(u32 /*device*/, u32 indices_guest) {
+  if (bd::gpu::skin_census::Enabled())
+    bd::gpu::skin_census::NoteIndices(indices_guest);
   auto *ib =
       bd::gpu::HostResourceHeap::FromGuest<bd::gpu::GuestBuffer>(indices_guest);
   // Physical IBs wrap an engine-owned struct FromGuest misses (same as

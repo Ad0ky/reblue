@@ -25,6 +25,7 @@
 #include "engine/engine.h"
 #include "engine/frame_interp.h"
 #include "engine/visibility.h"
+#include "gpu/skin_census.h"
 #include "gpu/d3d.h"
 #include "gpu/device.h"
 #include "gpu/host_resource_heap.h"
@@ -225,6 +226,8 @@ extern "C" REX_FUNC(D3DDevice_ReleaseThreadOwnership) {
   (void)base;
   bd::engine::FrameProfileRenderEnd();
   bd::engine::vis::RenderFrameEnd();
+  if (bd::gpu::skin_census::Enabled())
+    bd::gpu::skin_census::FrameEnd();
   ctx.r3.u64 = 0;
 }
 
