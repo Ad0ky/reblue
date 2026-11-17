@@ -961,3 +961,16 @@ recognise). localize_check.py compares an abi copy's argument registers at
 its calls and r1, r3, f1 and the preserved registers at the end: 300 runs on
 AArch64 (qemu), 154 identical, 145 cut off by the timer, 1 emulator crash
 (seed 201) that the copy without abi has as well.
+
+## Draw Thread: what of its work could move (2026-11-17)
+
+Castle street, 46feff5 base route: the Draw Thread is ~59 % busy. Our own
+code is ~15 % of its samples: the draw snapshot (IssueDraw, the delta
+constant capture, ~5 %: it has to run when the game draws, the game changes
+that state right after), and the lookups of the host buffer and texture
+behind SetStreamSource / SetIndices / SetTexture (~5 %, data-cache misses and
+a mutex). The lookups cannot move to the render-queue thread: a texture can
+be evicted between the draw and its turn there, and a later lookup would miss
+it (the green debug texture). ResolveGuestTexture took g_mirror_mutex for a
+map probe on every call; it now answers through a LookupCache kept equal to
+g_native_mirrors under that mutex (the physical buffers already did this).
