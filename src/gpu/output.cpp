@@ -166,6 +166,11 @@ void Output::NoteViewport(u32 target_w, u32 target_h, u32 vp_w, u32 vp_h) {
             vp_h, target_w, target_h);
 }
 
+bool Output::IsPreviousRenderSize(u32 w, u32 h) {
+  const u64 previous = g_previous_size.load(std::memory_order_relaxed);
+  return previous != 0 && w == u32(previous >> 32) && h == u32(previous);
+}
+
 bool Output::MarkStaleFrame() {
   if (g_stale_presents.load(std::memory_order_relaxed) <= 0)
     return false;

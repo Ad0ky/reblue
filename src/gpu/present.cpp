@@ -464,8 +464,8 @@ void Video::Present(GuestTexture *frontBuffer) {
   }
 
   // Dynamic resolution (bd_switch_dynamic_resolution): the first frames after
-  // the render size changes come from freshly rebuilt targets (the screen
-  // blinked at each change), so the last image stays on screen for two.
+  // the render size changes can carry the old-size picture (seeded from a
+  // target of the old size): those are not shown (TakeStaleFrame).
   // Both checks come before the swapchain acquire: an image acquired and not
   // presented is lost, and deko3d aborts on the next acquire once none is left
   // (the console crashed at the first change, 2026-11-13).
@@ -475,17 +475,15 @@ void Video::Present(GuestTexture *frontBuffer) {
   // lasts until the source matches it (at most 6 frames, in case the source is
   // something not render-sized).
   {
-    static u32 s_last_w = 0, s_last_h = 0;
     static u32 s_gen = Output::Generation();
-    static int s_hold = 0;
     static int s_wait = 0;
     const u32 gen = Output::Generation();
     if (gen != s_gen) {
       s_gen = gen;
       s_wait = 6;
     }
-    // A frame whose draws still used viewports of the old size (lists built
-    // before the change): the last image stays on screen instead.
+    // A frame with old-size content (a viewport or a composite seed of the
+    // old size): the last image stays on screen instead.
     if (Output::TakeStaleFrame()) {
       AbandonFrame(s, lock);
       return;
@@ -499,15 +497,10 @@ void Video::Present(GuestTexture *frontBuffer) {
       }
       s_wait = 0;
     }
-    if (s_last_w != 0 && (rt->width != s_last_w || rt->height != s_last_h))
-      s_hold = 2;
-    s_last_w = rt->width;
-    s_last_h = rt->height;
-    if (s_hold > 0) {
-      --s_hold;
-      AbandonFrame(s, lock);
-      return;
-    }
+    // The two-frame hold after each size change is gone: the frames that
+    // blinked are the ones TakeStaleFrame drops (seeds of the old size), and
+    // the four hidden frames made a visible stutter at each change
+    // (2026-11-17).
   }
 
   u32 texture_index = 0;

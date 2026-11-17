@@ -145,13 +145,14 @@ void SeedFreshColorTarget(VideoState &s, GuestTexture *rt, bool full_screen) {
     seed_src = seed_src->sourceSurface;
   }
   // Dynamic resolution: right after a render size change the chain head can
-  // be a target of the old size (or a 1280x720 game texture), and the seed
-  // copy is 1:1, so the new target got the old-size picture in its top-left
-  // corner, under the blended composite (one frame at each change, video of
-  // 2026-11-17). Not seeded from another size: the frame is not shown instead
-  // and the last image stays on screen.
+  // be a target of the old render size, and the new target got the old-size
+  // picture in its top-left corner, under the blended composite (one frame
+  // at each change, video of 2026-11-17). Not seeded from the old size: the
+  // frame is not shown instead and the last image stays on screen. Seeds from
+  // other sizes (the game's 1280x720 textures, stretched) are normal and stay.
   if (seed_src &&
       (seed_src->width != rt->width || seed_src->height != rt->height) &&
+      Output::IsPreviousRenderSize(seed_src->width, seed_src->height) &&
       Output::MarkStaleFrame()) {
     if (Output::DiagFrames() > 0)
       BD_INFO("[dr-diag] seed {:08X} {}x{} -> {:08X} {}x{} skipped (size)",

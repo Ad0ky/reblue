@@ -996,3 +996,10 @@ blended composite. During the presents after a change, a seed of another
 size is skipped and the frame is not shown. Writing the renderer's screen
 size at each change was reverted: the game's 2D layout (the dialog box text
 clip) expects the size from the renderer's creation.
+
+Stutter at each change (same day): every change hid about four frames (two
+for the old-size seed and the present after it, two more from the older
+fixed hold), a quarter of a second at 20 fps, and a seed from any other size
+counted, so a 1280x720 game texture as chain head (a normal, stretched seed)
+hid up to 10 frames. Now only a seed of the previous render size makes a
+frame stale, and the fixed two-frame hold is removed.

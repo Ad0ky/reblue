@@ -57,6 +57,8 @@ public:
   // Marks the frame being drawn as not to be shown, within the presents
   // after a render size change; false outside them.
   static bool MarkStaleFrame();
+  // The render size before the last change.
+  static bool IsPreviousRenderSize(u32 w, u32 h);
 
   static bool RenderSize(u32 &w, u32 &h);
 
