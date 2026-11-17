@@ -21,6 +21,9 @@ void ApplySwitchClocks();
 // bd_switch_handheld_height is set (540 by default): false docked, or when it is
 // 0. The swapchain stays at the display size and the frame is scaled to it.
 bool SwitchHandheldRenderSize(u32 &w, u32 &h);
+// The same at bd_switch_handheld_height, whatever size dynamic resolution
+// has picked: false when dynamic resolution is off, docked, or no height.
+bool SwitchHandheldBaseRenderSize(u32 &w, u32 &h);
 
 // Dynamic resolution (bd_switch_dynamic_resolution, handheld only): fed each
 // frame's measured GPU time; true when the handheld render size it wants
@@ -40,6 +43,7 @@ void SetCurrentThreadPriority(int priority);
 #else
 inline void ApplySwitchClocks() {}
 inline bool SwitchHandheldRenderSize(u32 &, u32 &) { return false; }
+inline bool SwitchHandheldBaseRenderSize(u32 &, u32 &) { return false; }
 inline bool SwitchDynamicResolutionFrame(double) { return false; }
 inline bool SwitchFsrWanted(u32, u32, u32, u32) { return false; }
 inline void SpreadCurrentThread(int) {}

@@ -361,6 +361,19 @@ bool SwitchHandheldRenderSize(u32 &w, u32 &h) {
   return true;
 }
 
+bool SwitchHandheldBaseRenderSize(u32 &w, u32 &h) {
+  if (!REXCVAR_GET(bd_switch_dynamic_resolution))
+    return false;
+  const int height = REXCVAR_GET(bd_switch_handheld_height);
+  if (height <= 0 || height >= 720)
+    return false;
+  if (appletGetOperationMode() != AppletOperationMode_Handheld)
+    return false;
+  h = static_cast<u32>(height) & ~1u;
+  w = ((h * 16 + 8) / 9) & ~1u;
+  return true;
+}
+
 bool SwitchDynamicResolutionFrame(double gpu_ms) {
   if (!REXCVAR_GET(bd_switch_dynamic_resolution) || !(gpu_ms > 0.0))
     return false;

@@ -1003,3 +1003,12 @@ fixed hold), a quarter of a second at 20 fps, and a seed from any other size
 counted, so a 1280x720 game texture as chain head (a normal, stretched seed)
 hid up to 10 frames. Now only a seed of the previous render size makes a
 frame stale, and the fixed two-frame hold is removed.
+
+HUD and picture size at each change (same day): 960x540 is rounded to
+960x536 (aspect 1.791) while 768x432 is exactly 16:9, and the render size's
+own aspect drove the projection, the 2D layout fit (design overscan, active
+above 1% off 16:9) and the present fit (1280x712 against 1280x720). So the
+HUD moved sideways and the picture changed height at each change. With
+dynamic resolution on, RenderAspect now gives the aspect of the configured
+size as rendered (960x536) at every size, so each size looks like the
+configured one.

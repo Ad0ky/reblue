@@ -261,6 +261,16 @@ bool Output::StretchToFill() {
 
 double Output::RenderAspect() {
   u32 w = 0, h = 0;
+  // Dynamic resolution: every size keeps the aspect of the configured one as
+  // rendered (960x540 is rounded to 960x536, 1.791, while 768x432 is exactly
+  // 16:9), so the projection, the 2D layout fit and the present fit stay the
+  // same at every size: with each its own, the HUD and the picture moved and
+  // changed size at each change (video of 2026-11-17).
+  if (bd::platform::SwitchHandheldBaseRenderSize(w, h)) {
+    if (const u64 base = FitInside(w, h))
+      return static_cast<double>(u32(base >> 32)) /
+             static_cast<double>(u32(base));
+  }
   if (RenderSize(w, h) && h)
     return static_cast<double>(w) / static_cast<double>(h);
   return 16.0 / 9.0;
