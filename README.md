@@ -81,7 +81,7 @@ Most options are in the game's own **Settings** menu. The rest are in `sdmc:/swi
 | `bd_deko3d_bone_row_zero` | true | Skinning skips a per-read range check (same picture, faster). Set false only to rule it out when reporting a graphics problem. |
 | `bd_occlusion_skip` | false | Experimental: objects completely hidden behind others in the last frames are not drawn. Something uncovered very quickly could appear a frame late. |
 | `bd_shadow_cull_unseen` | 0 | Experimental: objects whose shadow cannot fall inside the view are not drawn into the shadow map. 1 on, except in frames with water reflections; 2 on everywhere. |
-| `bd_deko3d_early_alpha` | false | The foliage's pixel shader tests transparency first, and a 2x2 block of pixels that would all be cut out stops there instead of running the whole shader. Pixels that are kept compute exactly what they did. Being measured. |
+| `bd_deko3d_early_alpha` | false | The foliage's pixel shader tests transparency first, and a 2x2 block of pixels that would all be cut out stops there instead of running the whole shader. Pixels that are kept compute exactly what they did. Measured slower (the foliage 8.5 against 7.1 ms a frame in the castle street), so leave it off. |
 | `bd_switch_dynamic_resolution` | false | Experimental, handheld only: the render resolution drops from 960x540 to 768x432 when the GPU is over budget and comes back when it has room. The picture is softer while it is lower, each change hitches briefly and can show a wrong frame, and in the busiest areas it barely raises the frame rate (their cost is not in the pixels). |
 
 The [installation guide](docs/INSTALL-SWITCH.md#settings) explains the release's `reblue.toml`.

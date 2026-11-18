@@ -1145,3 +1145,11 @@ the alpha slice (the colour textures) is not shared with the rest, so kept
 pixels compute it twice. Gain = cut pixels in whole quads x the 64 % of the
 shader they skip, less the slice the others repeat: 1-2 ms of the foliage's 6
 expected if most cut pixels are in whole quads.
+
+A/B (2026-11-18 19:45-19:54, castle street, bd_gpu_profile 2, five steady
+windows each): off, the foliage's pixel shader 6.98-7.18 ms a frame, 11.9-12.2
+us/Kpx, GPU 47.0-47.2 ms; on, 8.51-8.70 ms, 16.5-16.8 us/Kpx, GPU 49.6-50.0
+ms. The early test costs more than it saves: every pixel pays the alpha slice
+once more (uam does not share it with the rest), and too few cut pixels are
+in quads cut out whole to make up for it. Left in, off by default; not worth
+more work.
