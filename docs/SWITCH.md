@@ -1181,3 +1181,10 @@ their 7,000-10,500 pose samples were replaced: the saved poses were kept by
 pose buffer, and the game alternates a slot's pose between two buffers from
 step to step, so the saved one was always two steps old. They are now kept
 by object and clip.
+
+Second run (15:32-15:33, castle street, 0.15, 5cc9fe5): half of the small
+characters' samples replaced as meant (3,300-5,400 a 10 s window, 22-27 a
+step). The Main Thread's update in the street's windows: 25.8, 29.7, 31.3,
+29.6 ms against 32.1, 31.3, 32.2, 32.4 in the first run (nothing replaced):
+1-3 ms, 5-10 %. The frame rate does not move: in those windows the Draw
+Thread renders 36-44 ms and the Main Thread waits for it 7-19 ms a step.
