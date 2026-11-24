@@ -1660,7 +1660,10 @@ struct PoseCopy {
   u32 skeleton = 0, clip = 0, step = 0;
   std::vector<u8> bytes;
 };
-std::unordered_map<u32, PoseCopy> g_poseCopies; // by pose buffer (Main Thread)
+// By object and clip: the game alternates a slot's pose between two buffers
+// from one step to the next, so by buffer the saved pose was always two steps
+// old and never reused (2026-11-24 run: 12-71 of 7,000-10,500).
+std::unordered_map<u64, PoseCopy> g_poseCopies;
 std::mutex g_poseMutex;
 struct AnimLodStats {
   u64 updates = 0, far = 0, samples = 0, reused = 0, sampled = 0;
@@ -1747,6 +1750,7 @@ REX_HOOK_RAW(sub_82289888) {
     return;
   }
   const u32 buffer = ctx.r3.u32, skeleton = ctx.r4.u32, clip = ctx.r5.u32;
+  const u64 key = (u64(object) << 32) | clip;
   const u32 bones = bd::mem::try_load<u32>(object + kVOBoneCount);
   u8 *guest = (bones && bones <= kMaxPoseBones)
                   ? bd::mem::try_at<u8>(buffer)
@@ -1760,7 +1764,7 @@ REX_HOOK_RAW(sub_82289888) {
   ++g_animLodStats.samples;
   {
     std::lock_guard lock(g_poseMutex);
-    PoseCopy &c = g_poseCopies[buffer];
+    PoseCopy &c = g_poseCopies[key];
     if (t_animReuse && c.skeleton == skeleton && c.clip == clip &&
         c.bytes.size() == size && c.step + 1 == step) {
       std::memcpy(guest, c.bytes.data(), size);
@@ -1770,7 +1774,7 @@ REX_HOOK_RAW(sub_82289888) {
   }
   REBLUE_HOT_CALL(sub_82289888)(ctx, base);
   std::lock_guard lock(g_poseMutex);
-  PoseCopy &c = g_poseCopies[buffer];
+  PoseCopy &c = g_poseCopies[key];
   c.skeleton = skeleton;
   c.clip = clip;
   c.step = step;

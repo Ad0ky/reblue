@@ -1174,3 +1174,10 @@ changes 15 times a second instead of 30. Characters alternate by address, so
 half of them sample on each step. The log gets an `[anim-lod]` line every
 10 s: animation updates, those of small characters, pose samples and how many
 were replaced. Not measured yet.
+
+First run (13:40-13:41, castle street, 0.15): 6,300-9,300 of 18,000-25,700
+animation updates a 10 s window were of small characters, but only 12-71 of
+their 7,000-10,500 pose samples were replaced: the saved poses were kept by
+pose buffer, and the game alternates a slot's pose between two buffers from
+step to step, so the saved one was always two steps old. They are now kept
+by object and clip.
