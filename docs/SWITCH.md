@@ -1153,3 +1153,24 @@ ms. The early test costs more than it saves: every pixel pays the alpha slice
 once more (uam does not share it with the rest), and too few cut pixels are
 in quads cut out whole to make up for it. Left in, off by default; not worth
 more work.
+
+## Far characters posed every other frame (2026-11-24, off by default)
+
+The 1.3.6-to-now comparison (standard route, fresh PGO profile) left the frame
+rate where it was: in the castle street the Main Thread's update is 30-34 ms
+(about 70 % animation, ~100 posed characters), the Draw Thread 34-45 ms in
+the busiest windows, the GPU ~35 ms. `bd_anim_far_half_rate` (a share of the
+screen's height, 0 off) is the first option aimed at the animation that
+changes the picture: a character whose bounds looked smaller than that in
+every view that drew it in the last 4 frames (engine/visibility.cpp,
+MeasureSize, from the same node spheres as the occlusion test) is posed every
+other step. bdAnimationUpdate still runs every step, so the clip cursor,
+events, effects and collisions are as before; only sub_82289888, a slot's
+keyframe sample (memset of the slot's 48 bytes a bone, then every bone at the
+slot's time), is replaced on the other step by the bytes that slot's buffer
+got on the step before, when the skeleton and clip are the same
+(frame_interp.cpp). The animation keeps its speed; the far character's pose
+changes 15 times a second instead of 30. Characters alternate by address, so
+half of them sample on each step. The log gets an `[anim-lod]` line every
+10 s: animation updates, those of small characters, pose samples and how many
+were replaced. Not measured yet.

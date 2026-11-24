@@ -47,6 +47,9 @@
 
 #include <rex/cvar.h>
 
+#include <atomic>
+#include <mutex>
+#include <iterator>
 #include "core/logging.h"
 #include "core/memory_helpers.h"
 #include "engine/state_layout.h"
@@ -61,6 +64,13 @@ REXCVAR_DEFINE_INT32(bd_shadow_cull_unseen, 0, "Switch",
                      "there too (a reflection could then miss the shadow of "
                      "something outside the view). Read at start.");
 
+REXCVAR_DEFINE_DOUBLE(bd_anim_far_half_rate, 0.0, "Switch",
+                      "Characters that look smaller than this share of the "
+                      "screen's height (0.15: under 15 %) are posed every other "
+                      "frame: their animation keeps its speed, its pose "
+                      "changes 15 times a second instead of 30. 0 off. Read at "
+                      "start.");
+
 namespace bd::engine::vis {
 namespace {
 
@@ -74,6 +84,7 @@ constexpr u32 kViewSearchBytes = 0x300;
 struct Config {
   bool occlusion = false;
   int shadow = 0;
+  float animFar = 0.0f; // bd_anim_far_half_rate
   bool any = false;
 };
 const Config &Cfg() {
@@ -81,11 +92,13 @@ const Config &Cfg() {
     Config v;
     v.occlusion = REXCVAR_GET(bd_occlusion_skip);
     v.shadow = REXCVAR_GET(bd_shadow_cull_unseen);
-    v.any = v.occlusion || v.shadow > 0;
+    const double far = REXCVAR_GET(bd_anim_far_half_rate);
+    v.animFar = far > 0.0 && far < 1.0 ? float(far) : 0.0f;
+    v.any = v.occlusion || v.shadow > 0 || v.animFar > 0.0f;
     // Always, so a run's log says whether the toml's lines were read.
     BD_INFO("[visibility] bd_occlusion_skip = {}, bd_shadow_cull_unseen = {}, "
-            "bd_frame_profile = {}",
-            v.occlusion, v.shadow, REXCVAR_GET(bd_frame_profile));
+            "bd_anim_far_half_rate = {}, bd_frame_profile = {}",
+            v.occlusion, v.shadow, v.animFar, REXCVAR_GET(bd_frame_profile));
     return v;
   }();
   return c;
@@ -161,6 +174,8 @@ struct Object {
 
 struct Scope {
   bool active = false, testable = false;
+  bool measure = false; // bd_anim_far_half_rate: the object's size on screen
+  u32 objectAddr = 0;
   u32 vpSerial = 0;   // g.vp.serial at the object's last node
   bool vpMixed = false; // its nodes were drawn under different matrices
   bool vpSeen = false;
@@ -219,6 +234,18 @@ struct State {
   std::chrono::steady_clock::time_point lastLog{};
 };
 State g;
+
+// bd_anim_far_half_rate: each object's largest size on screen in the frame
+// (a share of the screen's height), written by the Draw Thread at the end of
+// the object, read by the Main Thread when it animates.
+struct AnimSize {
+  float share = 0.0f;
+  u32 frame = 0;
+};
+std::mutex g_animMutex;
+std::unordered_map<u32, AnimSize> g_animSizes;
+std::atomic<u32> g_animFrame{0};
+constexpr u32 kAnimSizeAge = 4; // frames a size stays usable
 
 constexpr float kTurnCos = 0.99863f;  // 3 degrees
 constexpr float kTurnTan = 0.05241f;
@@ -281,16 +308,8 @@ const Test *Decide(Scope &sc) {
   return nullptr;
 }
 
-void SubmitTest(Scope &sc) {
-  OcclusionStats &st = g.stats;
-  if (sc.nodes.empty())
-    return;
-  if (!sc.vpSeen || sc.vpMixed || sc.vp.view != g.view ||
-      sc.vp.frame != g.frame) {
-    ++st.noViewProj;
-    return;
-  }
-  // The nodes' bounding sphere: the middle of their box, the farthest reach.
+// The nodes' bounding sphere: the middle of their box, the farthest reach.
+void NodesSphere(const Scope &sc, float center[3], float &radius) {
   float lo[3], hi[3];
   for (int i = 0; i < 3; ++i) {
     lo[i] = 1e30f;
@@ -301,12 +320,52 @@ void SubmitTest(Scope &sc) {
       lo[i] = std::min(lo[i], n.c[i] - n.r);
       hi[i] = std::max(hi[i], n.c[i] + n.r);
     }
-  float center[3];
   for (int i = 0; i < 3; ++i)
     center[i] = 0.5f * (lo[i] + hi[i]);
-  float radius = 0.0f;
+  radius = 0.0f;
   for (const auto &n : sc.nodes)
     radius = std::max(radius, Dist(n.c, center) + n.r);
+}
+
+// bd_anim_far_half_rate: the object's height on screen as a share of the
+// screen's (its sphere's diameter over the 2 units of clip space), kept as
+// the largest of the frame's views. An object too near the eye to measure
+// counts as large.
+void MeasureSize(const Scope &sc) {
+  if (sc.nodes.empty() || !sc.vpSeen || sc.vpMixed || sc.vp.view != g.view ||
+      sc.vp.frame != g.frame)
+    return;
+  float center[3], radius;
+  NodesSphere(sc, center, radius);
+  const float *c = sc.vp.c;
+  const float w = center[0] * c[12] + center[1] * c[13] + center[2] * c[14] +
+                  c[15];
+  const float ly = std::sqrt(c[4] * c[4] + c[5] * c[5] + c[6] * c[6]);
+  const float lw = std::sqrt(c[12] * c[12] + c[13] * c[13] + c[14] * c[14]);
+  float share = 1.0f;
+  if (w - radius * lw > 1e-3f && std::isfinite(w))
+    share = std::min(1.0f, radius * ly / (w - radius * lw));
+  std::lock_guard lock(g_animMutex);
+  AnimSize &a = g_animSizes[sc.objectAddr];
+  if (a.frame != g.frame) {
+    a.frame = g.frame;
+    a.share = share;
+  } else {
+    a.share = std::max(a.share, share);
+  }
+}
+
+void SubmitTest(Scope &sc) {
+  OcclusionStats &st = g.stats;
+  if (sc.nodes.empty())
+    return;
+  if (!sc.vpSeen || sc.vpMixed || sc.vp.view != g.view ||
+      sc.vp.frame != g.frame) {
+    ++st.noViewProj;
+    return;
+  }
+  float center[3], radius;
+  NodesSphere(sc, center, radius);
 
   const float inside = radius * (1.0f + kNodeSlack);
   const float eyeSlack = radius * kEyeSlack;
@@ -817,11 +876,21 @@ void RenderFrameEnd() {
   if (Cfg().shadow > 0)
     CloseCameraView();
   ++g.frame;
+  if (Cfg().animFar > 0.0f) {
+    g_animFrame.store(g.frame, std::memory_order_relaxed);
+    // Objects not drawn for a while (gone, or out of every view).
+    if ((g.frame & 255) == 0) {
+      std::lock_guard lock(g_animMutex);
+      for (auto it = g_animSizes.begin(); it != g_animSizes.end();)
+        it = g.frame - it->second.frame > 64 ? g_animSizes.erase(it)
+                                               : std::next(it);
+    }
+  }
   LogStats();
 }
 
 void ObjectBegin(u32 object) {
-  if (!Cfg().occlusion)
+  if (!Cfg().occlusion && !(Cfg().animFar > 0.0f))
     return;
   Scope &sc = g.scope;
   sc.active = true;
@@ -829,8 +898,11 @@ void ObjectBegin(u32 object) {
   sc.hidden = nullptr;
   sc.nodes.clear();
   sc.vpSeen = sc.vpMixed = false;
-  if (!object || !g.view || !bd::gpu::occlusion_proxy::Enabled() ||
-      InShadowPass() || !ViewPose(g.view, sc.eye, sc.dir))
+  sc.objectAddr = object;
+  sc.measure = Cfg().animFar > 0.0f && object && g.view && !InShadowPass();
+  if (!Cfg().occlusion || !object || !g.view ||
+      !bd::gpu::occlusion_proxy::Enabled() || InShadowPass() ||
+      !ViewPose(g.view, sc.eye, sc.dir))
     return;
   sc.testable = true;
   sc.key = (u64(g.view) << 32) | object;
@@ -849,11 +921,13 @@ void ObjectEnd() {
   if (sc.testable && !sc.nodes.empty()) {
     SubmitTest(sc);
   }
+  if (sc.measure)
+    MeasureSize(sc);
 }
 
 bool NodeHidden(const PPCContext &ctx) {
   Scope &sc = g.scope;
-  if (!sc.active || !sc.testable)
+  if (!sc.active || (!sc.testable && !sc.measure))
     return false;
   Scope::Node n;
   if (!NodeSphere(ctx, n.c, n.r))
@@ -869,6 +943,8 @@ bool NodeHidden(const PPCContext &ctx) {
   }
   if (sc.nodes.size() < 256)
     sc.nodes.push_back(n);
+  if (!sc.testable)
+    return false;
   if (!sc.hidden || Dist(n.c, sc.hidden->center) + n.r > sc.hidden->inside)
     return false;
   ++g.stats.skipped;
@@ -917,6 +993,19 @@ bool ShadowCasterUnseen(const PPCContext &ctx, double world_radius,
     return false;
   ++sh.culled;
   return true;
+}
+
+bool AnimLodOn() { return Cfg().animFar > 0.0f; }
+
+bool AnimFar(u32 object) {
+  if (!(Cfg().animFar > 0.0f) || !object)
+    return false;
+  const u32 frame = g_animFrame.load(std::memory_order_relaxed);
+  std::lock_guard lock(g_animMutex);
+  const auto it = g_animSizes.find(object);
+  if (it == g_animSizes.end() || frame - it->second.frame > kAnimSizeAge)
+    return false;
+  return it->second.share < Cfg().animFar;
 }
 
 void NoteReflectionDraw() {

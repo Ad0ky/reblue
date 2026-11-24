@@ -49,4 +49,12 @@ bool ShadowCasterUnseen(const PPCContext &ctx, double world_radius,
 // Draw Thread: an object was drawn into a plane reflection this frame.
 void NoteReflectionDraw();
 
+// bd_anim_far_half_rate (2026-11-24): characters that look smaller than that
+// share of the screen's height are posed every other frame (frame_interp.cpp's
+// bdAnimationUpdate and sub_82289888 hooks). AnimLodOn: the setting is on.
+// AnimFar (Main Thread): the object was drawn in the last frames and at most
+// that size in every view that drew it.
+bool AnimLodOn();
+bool AnimFar(u32 object);
+
 } // namespace bd::engine::vis

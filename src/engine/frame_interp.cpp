@@ -1644,8 +1644,74 @@ REX_HOOK_RAW(issActor__Update) {
   g_evtWindowClosing = false;
 }
 
+// bd_anim_far_half_rate (2026-11-24): a character that looks small (vis::
+// AnimFar) is posed every other step. bdAnimationUpdate still runs every step
+// (its cursor, events, effects and collisions as before); only its per-slot
+// keyframe sampling, sub_82289888 (memset of the slot's pose, then a sample
+// of every bone at the slot's time), is replaced on the other steps by the
+// pose that slot got on the step before. The animation keeps its speed; the
+// far character's pose changes half as often. Objects alternate by address,
+// so half of them sample on each step.
+namespace {
+std::atomic<u32> g_mainSteps{0};
+thread_local u32 t_animObject = 0;
+thread_local bool t_animFar = false, t_animReuse = false;
+struct PoseCopy {
+  u32 skeleton = 0, clip = 0, step = 0;
+  std::vector<u8> bytes;
+};
+std::unordered_map<u32, PoseCopy> g_poseCopies; // by pose buffer (Main Thread)
+std::mutex g_poseMutex;
+struct AnimLodStats {
+  u64 updates = 0, far = 0, samples = 0, reused = 0, sampled = 0;
+  std::chrono::steady_clock::time_point last{};
+} g_animLodStats;
+constexpr u32 kPoseBytesPerBone = 48;
+constexpr u32 kMaxPoseBones = 512;
+
+void AnimLodLog() {
+  AnimLodStats &st = g_animLodStats;
+  const auto now = std::chrono::steady_clock::now();
+  if (st.last.time_since_epoch().count() == 0)
+    st.last = now;
+  if (now - st.last < std::chrono::seconds(10))
+    return;
+  BD_INFO("[anim-lod] 10 s: {} animation updates, {} of small characters; "
+          "{} pose samples, {} replaced by the step before's pose ({:.0f} %), "
+          "{} sampled for reuse",
+          st.updates, st.far, st.samples, st.reused,
+          st.samples ? 100.0 * double(st.reused) / double(st.samples) : 0.0,
+          st.sampled);
+  st = AnimLodStats{};
+  st.last = now;
+}
+} // namespace
+
 REX_EXTERN(__imp__bdAnimationUpdate);
 REX_HOOK_RAW(bdAnimationUpdate) {
+  const u32 lodObject = ctx.r3.u32;
+  const u32 prevObject = t_animObject;
+  const bool prevFar = t_animFar, prevReuse = t_animReuse;
+  if (bd::engine::vis::AnimLodOn()) {
+    const bool far = bd::engine::vis::AnimFar(lodObject);
+    t_animObject = lodObject;
+    t_animFar = far;
+    t_animReuse =
+        far && ((g_mainSteps.load(std::memory_order_relaxed) +
+                 (lodObject >> 4)) & 1u) != 0;
+    ++g_animLodStats.updates;
+    g_animLodStats.far += far;
+    AnimLodLog();
+  }
+  struct Restore {
+    u32 o;
+    bool f, r;
+    ~Restore() {
+      t_animObject = o;
+      t_animFar = f;
+      t_animReuse = r;
+    }
+  } restore{prevObject, prevFar, prevReuse};
   auto *vo = g_evtWindowClosing ? TryStruct<CharaAnim_t>(ctx.r3.u32) : nullptr;
   bool hold = false;
   f32 length = 0.0f;
@@ -1669,6 +1735,49 @@ REX_HOOK_RAW(bdAnimationUpdate) {
   __imp__bdAnimationUpdate(ctx, base);
   if (hold)
     vo->cursorRate = cursorRate;
+}
+
+// A slot's keyframe sample (r3 its pose buffer, r4 the skeleton, r5 the
+// clip, f1 the time): see bdAnimationUpdate above.
+REBLUE_HOT_DECLARE(sub_82289888)
+REX_HOOK_RAW(sub_82289888) {
+  const u32 object = t_animObject;
+  if (!object || !t_animFar) {
+    REBLUE_HOT_CALL(sub_82289888)(ctx, base);
+    return;
+  }
+  const u32 buffer = ctx.r3.u32, skeleton = ctx.r4.u32, clip = ctx.r5.u32;
+  const u32 bones = bd::mem::try_load<u32>(object + kVOBoneCount);
+  u8 *guest = (bones && bones <= kMaxPoseBones)
+                  ? bd::mem::try_at<u8>(buffer)
+                  : nullptr;
+  if (!guest) {
+    REBLUE_HOT_CALL(sub_82289888)(ctx, base);
+    return;
+  }
+  const size_t size = size_t(bones) * kPoseBytesPerBone;
+  const u32 step = g_mainSteps.load(std::memory_order_relaxed);
+  ++g_animLodStats.samples;
+  {
+    std::lock_guard lock(g_poseMutex);
+    PoseCopy &c = g_poseCopies[buffer];
+    if (t_animReuse && c.skeleton == skeleton && c.clip == clip &&
+        c.bytes.size() == size && c.step + 1 == step) {
+      std::memcpy(guest, c.bytes.data(), size);
+      ++g_animLodStats.reused;
+      return;
+    }
+  }
+  REBLUE_HOT_CALL(sub_82289888)(ctx, base);
+  std::lock_guard lock(g_poseMutex);
+  PoseCopy &c = g_poseCopies[buffer];
+  c.skeleton = skeleton;
+  c.clip = clip;
+  c.step = step;
+  c.bytes.assign(guest, guest + size);
+  ++g_animLodStats.sampled;
+  if (g_poseCopies.size() > 4096)
+    g_poseCopies.clear();
 }
 
 namespace {
@@ -3727,6 +3836,7 @@ void FrameProfileReport(i64 now) {
 
 namespace bd::engine {
 void FrameProfileStepBegin() {
+  g_mainSteps.fetch_add(1, std::memory_order_relaxed);
   if (!FrameProfileOn())
     return;
   FrameProfile &p = g_fp;

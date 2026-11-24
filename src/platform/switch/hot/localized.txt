@@ -448,7 +448,7 @@ sub_822774D0
 sub_826A44F0
 Visual__Shader__Toon__vf04
 bdEffectUpdate
-sub_82289888
+sub_82289888 hooked  # bd_anim_far_half_rate (frame_interp.cpp)
 sub_822BA738
 sub_82187010
 sub_821BF8C8

@@ -34,6 +34,7 @@
   X(sub_8272EB40)                                                              \
   X(bdSoundCueUpdate)                                                          \
   X(sub_8246B5A8)                                                              \
+  X(sub_82289888)                                                              \
   X(sub_8272EC00)
 namespace bd::hot {
 #define REBLUE_HOT_DECLARE_ONE(name)                                           \
