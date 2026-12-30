@@ -20,11 +20,15 @@
 #include "engine/frame_clock.h"
 
 REXCVAR_DEFINE_BOOL(bd_fast_forward, false, "Cheats",
-                    "LT speeds the game up (cheats menu: L3 + R3). LT no "
-                    "longer resets the camera while this is on.");
-REXCVAR_DEFINE_BOOL(bd_fast_forward_toggle, false, "Cheats",
-                    "Fast-forward: false = while LT is held, true = LT turns "
-                    "it on and off.");
+                    "bd_fast_forward_button speeds the game up (cheats menu: "
+                    "L3 + R3).");
+REXCVAR_DEFINE_INT32(bd_fast_forward_button, 0, "Cheats",
+                     "Fast-forward button: 0 = L3, 1 = R3, 2 = Minus (which "
+                     "the camp menu also uses).")
+    .range(0, 2);
+REXCVAR_DEFINE_BOOL(bd_fast_forward_toggle, true, "Cheats",
+                    "Fast-forward: false = while the button is held, true = "
+                    "the button turns it on and off.");
 REXCVAR_DEFINE_INT32(bd_fast_forward_rate, 2, "Cheats",
                      "Fast-forward speed: 2, 3, 4, 6 or 8 times. The CPU sets "
                      "the limit in crowded places.")
@@ -105,6 +109,10 @@ void UpdateRoot(PPCContext &ctx, u8 *base, u32 root) {
 } // namespace
 
 bool Enabled() { return REXCVAR_GET(bd_fast_forward); }
+Button TheButton() {
+  return static_cast<Button>(
+      std::clamp(REXCVAR_GET(bd_fast_forward_button), 0, kButtonCount - 1));
+}
 bool ToggleMode() { return REXCVAR_GET(bd_fast_forward_toggle); }
 
 i32 Rate() {
@@ -120,6 +128,10 @@ i32 Rate() {
 void SetEnabled(bool on) {
   rex::cvar::SetFlagByName("bd_fast_forward", on ? "true" : "false");
 }
+void SetButton(Button button) {
+  rex::cvar::SetFlagByName("bd_fast_forward_button",
+                           std::to_string(static_cast<i32>(button)));
+}
 void SetToggleMode(bool toggle) {
   rex::cvar::SetFlagByName("bd_fast_forward_toggle", toggle ? "true" : "false");
 }
@@ -127,11 +139,11 @@ void SetRate(i32 rate) {
   rex::cvar::SetFlagByName("bd_fast_forward_rate", std::to_string(rate));
 }
 
-void Sample(bool lt, bool rt, bool allowed) {
+void Sample(bool held, bool allowed) {
   if (!Enabled() || !allowed) {
     g_on = false;
     g_armed = false;
-  } else if (!lt) {
+  } else if (!held) {
     if (!ToggleMode())
       g_on = false;
     g_armed = true;
@@ -139,7 +151,7 @@ void Sample(bool lt, bool rt, bool allowed) {
     g_on = ToggleMode() ? !g_on : true;
     g_armed = false;
   }
-  const bool active = g_on && !rt;
+  const bool active = g_on;
   if (active && !g_active.load(std::memory_order_relaxed)) {
     g_windowStart = Clock::now();
     g_windowTicks = 0;

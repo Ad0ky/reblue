@@ -1208,3 +1208,6 @@ stopped (`CutscenePause::HoldForMenu`); `ui/cheat_overlay.cpp` draws a copy.
   drawn, with interpolation off and the 30 fps cap. Extra updates stop after
   80 ms a frame. Each one costs a full update, so where that is ~30 ms (castle
   street) there is almost nothing to gain.
+- Its button is L3 (`bd_fast_forward_button`: R3 or Minus instead), on and off. The game
+  reads raw buttons 6 and 7 (L3, R3) only behind its debug flags and in its
+  tools, and 5 (Back) otherwise only in the camp menu (`sub_822D8238`).

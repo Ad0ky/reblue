@@ -20,9 +20,6 @@ public:
 
   u32 PadHeld() const { return padHeld_; }
 
-  // Takes buttons away from the game until the next Sample.
-  void Suppress(u32 bits) { padHeld_ &= ~bits; }
-
 private:
   InputSources() = default;
 

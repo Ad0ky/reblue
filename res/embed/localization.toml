@@ -1702,8 +1702,9 @@ nothing.us = "(nothing)"
 worn.us = "worn"
 character.us = "Character"
 not_joined.us = "Not in the party yet"
-fast_forward.us = "Fast-forward (ZL / LT)"
-fast_forward_mode.us = "Fast-forward trigger"
+fast_forward.us = "Fast-forward"
+fast_forward_button.us = "Fast-forward button"
+fast_forward_mode.us = "Fast-forward works"
 fast_forward_rate.us = "Fast-forward speed"
 memory_edits.us = "Allow memory edits"
 gold_add.us = "Add 100,000 gold"
@@ -1725,9 +1726,14 @@ characters.us = "Characters"
 inventory.us = "Inventory"
 equipment.us = "Equipment"
 
+[cheats.button]
+r3.us = "R3 (right stick)"
+l3.us = "L3 (left stick)"
+minus.us = "Minus / Back"
+
 [cheats.mode]
 hold.us = "While held"
-toggle.us = "On and off"
+toggle.us = "Press on, press off"
 
 [cheats.group]
 consumables.us = "Consumables"

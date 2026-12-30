@@ -39,8 +39,7 @@ constexpr u32 kL3 = 1u << 6;
 constexpr u32 kR3 = 1u << 7;
 constexpr u32 kA = 1u << 8;
 constexpr u32 kB = 1u << 9;
-constexpr u32 kLT = 0x4000u;
-constexpr u32 kRT = 0x8000u;
+constexpr u32 kMinus = 1u << 5;
 constexpr u32 kLB = 0x2000u;
 constexpr u32 kRB = 0x1000u;
 constexpr u32 kNav = kUp | kDown | kLeft | kRight;
@@ -75,6 +74,18 @@ int Wrap(int value, int count) {
   return count > 0 ? (value % count + count) % count : 0;
 }
 
+u32 FastForwardBit() {
+  switch (fast_forward::TheButton()) {
+  case fast_forward::Button::R3:
+    return kR3;
+  case fast_forward::Button::Minus:
+    return kMinus;
+  case fast_forward::Button::L3:
+    break;
+  }
+  return kL3;
+}
+
 std::string OnOff(bool on) { return i18n::Text(on ? "opt.on" : "opt.off"); }
 
 // 9999999 -> 9,999,999
@@ -99,17 +110,17 @@ bool CheatMenu::Poll(PPCContext &ctx, u8 *base) {
 
   const auto &pause = CutscenePause::Get();
   const bool busy = SofdecPlayer::Playing() || pause.Active();
-  fast_forward::Sample((held & kLT) != 0, (held & kRT) != 0, !open_ && !busy);
+  // Both sticks together are the menu's.
+  const bool both = (held & kL3) && (held & kR3);
+  fast_forward::Sample((held & FastForwardBit()) != 0 && !both,
+                       !open_ && !busy);
 
   if (!open_) {
     if (draining_) {
       draining_ = (held & kButtons) != 0;
       return true;
     }
-    if (fast_forward::Enabled())
-      InputSources::Get().Suppress(kLT);
     // A movie cannot be held, and loading goes on by itself.
-    const bool both = (held & kL3) && (held & kR3);
     if (!both || !(pressed & (kL3 | kR3)) || busy || !REXCVAR_GET(bd_cheats) ||
         Game::Get().LoadingScreenUp())
       return false;
@@ -130,7 +141,7 @@ bool CheatMenu::Poll(PPCContext &ctx, u8 *base) {
 
 void CheatMenu::Open() {
   open_ = true;
-  fast_forward::Sample(false, false, false);
+  fast_forward::Sample(false, false);
   picking_ = false;
   question_.clear();
   status_.clear();
@@ -295,6 +306,18 @@ void CheatMenu::BuildQuick() {
                    OnOff(fast_forward::Enabled()));
     row.step = [this](int) {
       fast_forward::SetEnabled(!fast_forward::Enabled());
+      dirtyConfig_ = true;
+    };
+  }
+  {
+    constexpr const char *kButtonKeys[fast_forward::kButtonCount] = {
+        "cheats.button.l3", "cheats.button.r3", "cheats.button.minus"};
+    const int button = static_cast<int>(fast_forward::TheButton());
+    Row &row = Add(i18n::Text("cheats.fast_forward_button"),
+                   i18n::Text(kButtonKeys[button]));
+    row.step = [this, button](int direction) {
+      fast_forward::SetButton(static_cast<fast_forward::Button>(
+          Wrap(button + direction, fast_forward::kButtonCount)));
       dirtyConfig_ = true;
     };
   }
