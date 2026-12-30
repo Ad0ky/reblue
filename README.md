@@ -63,7 +63,7 @@ Started from a **forwarder** that uses the 39-bit address space, the game can us
 
 ## Settings
 
-Most options are in the game's own **Settings** menu. The rest are in `sdmc:/switch/reblue/profiles/default/reblue.toml`, created on the first start. Each line is `name = value`; anything not listed keeps its default. The release's `reblue.toml` has the settings recommended for the Switch.
+Most options are in the game's own **Settings** menu. On the Switch it leaves out the PC-only rows (window, monitor, resolution, mouse, update check, surround levels) and adds Handheld Resolution, Handheld GPU Clock and Smoothing Threshold (Display), Shadow Redraw and Reflection Redraw (Graphics) and Face Buttons (Controls). The rest are in `sdmc:/switch/reblue/profiles/default/reblue.toml`, created on the first start. Each line is `name = value`; anything not listed keeps its default. The release's `reblue.toml` has the settings recommended for the Switch.
 
 | Option | Default | What it does |
 | :--- | :---: | :--- |

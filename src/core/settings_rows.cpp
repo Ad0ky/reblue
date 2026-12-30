@@ -12,6 +12,7 @@
 #include "core/i18n.h"
 #include "core/settings.h"
 
+#include <cstdlib>
 #include <iterator>
 #include <string>
 
@@ -42,6 +43,26 @@ bool RubyHidden() { return i18n::CurrentLocale() != engine::kLocaleJP; }
 // voice track on its load screen alone. reblue shows the row whenever
 // bd_boot.ini's [Voice] list gives it something to choose between.
 bool VoiceLanguageHidden() { return engine::Language().VoiceCount() < 2; }
+
+// Rows the Switch build has nothing behind: one fixed screen and no window, no
+// mouse, no HTTP client for the update check, and an audio output whose stereo
+// fold does not read the surround levels.
+bool HiddenOnSwitch() {
+#if defined(__SWITCH__)
+  return true;
+#else
+  return false;
+#endif
+}
+
+#if defined(__SWITCH__)
+// 0 and anything from 720 up render at the screen's full 1280x720.
+double HandheldHeightNum() {
+  const double h = std::strtod(
+      rex::cvar::GetFlagByName("bd_switch_handheld_height").c_str(), nullptr);
+  return (h <= 0.0 || h >= 720.0) ? 720.0 : h;
+}
+#endif
 
 double DisplayModeNum() {
   if (rex::cvar::GetFlagByName("fullscreen") != "true")
@@ -123,12 +144,20 @@ constexpr SettingOption kFOV[] = {
     {.text = "95", .num = 50},  {.text = "100", .num = 55},
     {.text = "105", .num = 60}, {.text = "110", .num = 65},
     {.text = "115", .num = 70}, {.text = "120", .num = 75}};
+#if defined(__SWITCH__)
+// The Switch screen refreshes at 60 Hz, so 90 and 120 would only be Unlimited.
+constexpr SettingOption kFPS[] = {
+    {.text = "30", .num = 30},
+    {.text = "60", .num = 60},
+    {.text = "Unlimited", .num = 0, .key = "opt.unlimited"}};
+#else
 constexpr SettingOption kFPS[] = {
     {.text = "30", .num = 30},
     {.text = "60", .num = 60},
     {.text = "90", .num = 90},
     {.text = "120", .num = 120},
     {.text = "Unlimited", .num = 0, .key = "opt.unlimited"}};
+#endif
 constexpr SettingOption kOnOff[] = {
     {.text = "Off", .num = 0, .value = "false", .key = "opt.off"},
     {.text = "On", .num = 1, .value = "true", .key = "opt.on"}};
@@ -277,6 +306,45 @@ constexpr SettingOption kPresetOpts[] = {
     {.text = "Custom",
      .num = 4,
      .key = gpu::ToString(gpu::QualityPreset::Custom)}};
+
+#if defined(__SWITCH__)
+// Handheld render heights, 16:9 and multiples of 9 like dynamic resolution's.
+constexpr SettingOption kHandheldHeight[] = {
+    {.text = "960x540", .num = 540, .value = "540"},
+    {.text = "1152x648", .num = 648, .value = "648"},
+    {.text = "1280x720", .num = 720, .value = "720"}};
+// bd_switch_gpu_mhz: 0 leaves the system's 307.2 MHz.
+constexpr SettingOption kHandheldGpuMhz[] = {
+    {.text = "307 MHz", .num = 0, .value = "0"},
+    {.text = "384 MHz", .num = 384, .value = "384"},
+    {.text = "460 MHz", .num = 460, .value = "460"}};
+// bd_shadow_update_interval and bd_reflection_update_interval.
+constexpr SettingOption kRedrawInterval[] = {
+    {.text = "Every Frame", .num = 1, .value = "1", .key = "opt.every_frame"},
+    {.text = "Every 2nd Frame",
+     .num = 2,
+     .value = "2",
+     .key = "opt.every_2nd_frame"},
+    {.text = "Every 3rd Frame",
+     .num = 3,
+     .value = "3",
+     .key = "opt.every_3rd_frame"},
+    {.text = "Every 4th Frame",
+     .num = 4,
+     .value = "4",
+     .key = "opt.every_4th_frame"}};
+// input_xbox_layout.
+constexpr SettingOption kFaceButtons[] = {
+    {.text = "By Letter", .num = 0, .value = "false", .key = "opt.face_by_letter"},
+    {.text = "By Position",
+     .num = 1,
+     .value = "true",
+     .key = "opt.face_by_position"}};
+// The aspect row is the only one left of the window group.
+constexpr const char *kAspectGroup = "menu.header.picture";
+#else
+constexpr const char *kAspectGroup = "menu.header.window";
+#endif
 
 template <size_t N> constexpr int OptCount(const SettingOption (&)[N]) {
   return static_cast<int>(N);
@@ -465,7 +533,8 @@ constexpr SettingRow kGameplaySettings[] = {
                        return Settings::Get().SetUpdateCheck(v != 0.0);
                      }},
      .options = kOnOff,
-     .count = OptCount(kOnOff)},
+     .count = OptCount(kOnOff),
+     .hidden = HiddenOnSwitch},
     {.label = "settings.gameplay.update_channel.label",
      .group = "menu.header.advanced",
      .binding = {.get =
@@ -479,7 +548,8 @@ constexpr SettingRow kGameplaySettings[] = {
                            static_cast<UpdateChannel>(static_cast<i32>(v)));
                      }},
      .options = kUpdateChannel,
-     .count = OptCount(kUpdateChannel)},
+     .count = OptCount(kUpdateChannel),
+     .hidden = HiddenOnSwitch},
     {.label = "settings.gameplay.developer_mode.label",
      .group = "menu.header.advanced",
      .binding = {
@@ -491,33 +561,53 @@ constexpr SettingRow kGameplaySettings[] = {
 };
 
 constexpr SettingRow kDisplaySettings[] = {
+#if defined(__SWITCH__)
+    {.label = "settings.display.handheld_resolution.label",
+     .group = "menu.header.handheld",
+     .desc = "settings.display.handheld_resolution.desc",
+     .binding = {.get = HandheldHeightNum, .cvar = "bd_switch_handheld_height"},
+     .options = kHandheldHeight,
+     .count = OptCount(kHandheldHeight),
+     .restart = true},
+    {.label = "settings.display.handheld_gpu_clock.label",
+     .group = "menu.header.handheld",
+     .desc = "settings.display.handheld_gpu_clock.desc",
+     .binding = {.cvar = "bd_switch_gpu_mhz"},
+     .options = kHandheldGpuMhz,
+     .count = OptCount(kHandheldGpuMhz),
+     .restart = true},
+#endif
     {.label = "settings.display.display_mode.label",
      .group = "menu.header.window",
      .binding = {.get = DisplayModeNum,
                  .cvar = "fullscreen",
                  .cvar2 = "fullscreen_exclusive"},
      .options = kDisplayMode,
-     .count = OptCount(kDisplayMode)},
+     .count = OptCount(kDisplayMode),
+     .hidden = HiddenOnSwitch},
     {.label = "settings.display.monitor.label",
      .group = "menu.header.window",
      .binding = {.cvar = "monitor"},
      .sliderUi = true,
-     .special = SettingSpecial::Monitor},
+     .special = SettingSpecial::Monitor,
+     .hidden = HiddenOnSwitch},
     {.label = "settings.display.resolution.label",
      .group = "menu.header.window",
      .binding = {.get = RenderResolutionNum, .setText = SetRenderResolution},
      .options = kResolution,
      .count = OptCount(kResolution),
-     .sliderUi = true},
+     .sliderUi = true,
+     .hidden = HiddenOnSwitch},
     {.label = "settings.display.window_size.label",
      .group = "menu.header.window",
      .binding = {.cvar = "window_width", .cvar2 = "window_height"},
      .options = kWindowSize,
      .count = OptCount(kWindowSize),
      .sliderUi = true,
-     .windowedGated = true},
+     .windowedGated = true,
+     .hidden = HiddenOnSwitch},
     {.label = "settings.display.aspect_ratio.label",
-     .group = "menu.header.window",
+     .group = kAspectGroup,
      .binding = {
          .get =
              [] {
@@ -546,7 +636,8 @@ constexpr SettingRow kDisplaySettings[] = {
      .smin = 0.0,
      .smax = 30.0,
      .sstep = 1.0,
-     .sfmt = "%.0f"},
+     .sfmt = "%.0f",
+     .hidden = HiddenOnSwitch},
     {.label = "settings.display.brightness.label",
      .group = "menu.header.picture",
      .binding = OptPercent<&engine::GameOptions::Brightness,
@@ -594,6 +685,18 @@ constexpr SettingRow kDisplaySettings[] = {
              [](double v) { return gpu::Settings::Get().SetVsync(v != 0.0); }},
      .options = kOnOff,
      .count = OptCount(kOnOff)},
+#if defined(__SWITCH__)
+    // bd_interp_min_fps: 0 keeps the smoothing on at any rate.
+    {.label = "settings.display.smoothing_min_fps.label",
+     .group = "menu.header.frame_rate",
+     .desc = "settings.display.smoothing_min_fps.desc",
+     .binding = {.cvar = "bd_interp_min_fps"},
+     .kind = SettingKind::Slider,
+     .smin = 0.0,
+     .smax = 60.0,
+     .sstep = 1.0,
+     .sfmt = "%.0f"},
+#endif
 };
 
 constexpr SettingRow kGraphicsSettings[] = {
@@ -676,6 +779,15 @@ constexpr SettingRow kGraphicsSettings[] = {
      .options = kShadowQuality,
      .count = OptCount(kShadowQuality),
      .sliderUi = true},
+#if defined(__SWITCH__)
+    {.label = "settings.graphics.shadow_interval.label",
+     .group = "menu.header.detail",
+     .desc = "settings.graphics.shadow_interval.desc",
+     .binding = {.cvar = "bd_shadow_update_interval"},
+     .options = kRedrawInterval,
+     .count = OptCount(kRedrawInterval),
+     .sliderUi = true},
+#endif
     {.label = "settings.graphics.reflections.label",
      .group = "menu.header.detail",
      .desc = "settings.graphics.reflections.desc",
@@ -692,6 +804,15 @@ constexpr SettingRow kGraphicsSettings[] = {
      .options = kReflectionQuality,
      .count = OptCount(kReflectionQuality),
      .sliderUi = true},
+#if defined(__SWITCH__)
+    {.label = "settings.graphics.reflection_interval.label",
+     .group = "menu.header.detail",
+     .desc = "settings.graphics.reflection_interval.desc",
+     .binding = {.cvar = "bd_reflection_update_interval"},
+     .options = kRedrawInterval,
+     .count = OptCount(kRedrawInterval),
+     .sliderUi = true},
+#endif
     {.label = "settings.graphics.post_processing.label",
      .group = "menu.header.detail",
      .desc = "settings.graphics.post_processing.desc",
@@ -769,7 +890,8 @@ constexpr SettingRow kAudioSettings[] = {
      .smin = 0.0,
      .smax = 2.0,
      .sstep = 0.05,
-     .sfmt = "%.2f"},
+     .sfmt = "%.2f",
+     .hidden = HiddenOnSwitch},
     {.label = "settings.audio.surround_level.label",
      .group = "menu.header.surround",
      .binding = {.get = [] { return audio::Settings::Get().SurroundLevel(); },
@@ -781,7 +903,8 @@ constexpr SettingRow kAudioSettings[] = {
      .smin = 0.0,
      .smax = 2.0,
      .sstep = 0.05,
-     .sfmt = "%.2f"},
+     .sfmt = "%.2f",
+     .hidden = HiddenOnSwitch},
     {.label = "settings.audio.lfe_level.label",
      .group = "menu.header.surround",
      .binding = {
@@ -791,7 +914,8 @@ constexpr SettingRow kAudioSettings[] = {
      .smin = 0.0,
      .smax = 2.0,
      .sstep = 0.05,
-     .sfmt = "%.2f"},
+     .sfmt = "%.2f",
+     .hidden = HiddenOnSwitch},
 };
 
 constexpr SettingRow kControlsSettings[] = {
@@ -833,13 +957,22 @@ constexpr SettingRow kControlsSettings[] = {
                      }},
      .options = kOnOff,
      .count = OptCount(kOnOff)},
+#if defined(__SWITCH__)
+    {.label = "settings.controls.face_buttons.label",
+     .group = "menu.header.controller",
+     .desc = "settings.controls.face_buttons.desc",
+     .binding = {.cvar = "input_xbox_layout"},
+     .options = kFaceButtons,
+     .count = OptCount(kFaceButtons)},
+#endif
     {.label = "settings.controls.mouse_sensitivity.label",
      .group = "menu.header.keyboard_mouse",
      .binding = {.cvar = "mnk_sensitivity"},
      .kind = SettingKind::Slider,
      .smin = 0.25,
      .smax = 10.0,
-     .sstep = 0.25},
+     .sstep = 0.25,
+     .hidden = HiddenOnSwitch},
     {.label = "settings.controls.mouse_cursor_opacity.label",
      .group = "menu.header.keyboard_mouse",
      .binding = {.get =
@@ -856,7 +989,8 @@ constexpr SettingRow kControlsSettings[] = {
      .smin = static_cast<double>(engine::Settings::kMouseCursorOpacityMin),
      .smax = static_cast<double>(engine::Settings::kMouseCursorOpacityMax),
      .sstep = 5.0,
-     .sfmt = "%.0f"},
+     .sfmt = "%.0f",
+     .hidden = HiddenOnSwitch},
 };
 
 // Order matches SettingsPage, which is also sidebar order.
