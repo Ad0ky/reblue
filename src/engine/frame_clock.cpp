@@ -15,6 +15,7 @@
 
 #include "core/logging.h"
 #include "engine/cutscene_pause.h"
+#include "engine/fast_forward.h"
 #include "engine/settings.h"
 #include "engine/sofdec_player.h"
 
@@ -93,7 +94,8 @@ namespace {
 
 bool InterpolationWanted() {
   const i32 fps = Settings::Get().FPSLimit();
-  return (fps == 0 || fps > 30) && !SofdecPlayer::Playing() && !g_slowFrames;
+  return (fps == 0 || fps > 30) && !SofdecPlayer::Playing() &&
+         !g_slowFrames && !fast_forward::Active();
 }
 
 // A 2 s average of the real frame time decides g_slowFrames, with a gap
@@ -147,8 +149,12 @@ void Advance() {
   {
     const double slept =
         double(g_pacingSleepNs.exchange(0, std::memory_order_relaxed)) * 1e-9;
-    UpdateSlowFrames(std::max(raw - slept, 0.0));
-    g_throttled.store(g_slowFrames, std::memory_order_relaxed);
+    // Fast-forward: every frame is a tick with the extra ones inside it, at
+    // 30 fps. Its long frames say nothing about the normal speed.
+    const bool fast = fast_forward::Active();
+    if (!fast)
+      UpdateSlowFrames(std::max(raw - slept, 0.0));
+    g_throttled.store(g_slowFrames || fast, std::memory_order_relaxed);
   }
   g_interp.store(InterpolationWanted(), std::memory_order_relaxed);
   g_interpKnown.store(true, std::memory_order_release);
@@ -178,6 +184,11 @@ void Advance() {
     g_tpsTicks = 0.0;
     g_tpsSeconds = 0.0;
   }
+}
+
+void CountExtraTick() {
+  ++g_tickCount;
+  g_tpsTicks += 1.0;
 }
 
 namespace {

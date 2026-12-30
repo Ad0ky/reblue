@@ -1188,3 +1188,23 @@ step). The Main Thread's update in the street's windows: 25.8, 29.7, 31.3,
 29.6 ms against 32.1, 31.3, 32.2, 32.4 in the first run (nothing replaced):
 1-3 ms, 5-10 %. The frame rate does not move: in those windows the Draw
 Thread renders 36-44 ms and the Main Thread waits for it 7-19 ms a step.
+
+## Cheats menu and fast-forward (2026-12-30)
+
+L3 + R3, after the Lost Odyssey port's menu. `engine/cheat_menu.cpp` runs in the
+pad poll on the Main Thread, so every edit is made there with the scene update
+stopped (`CutscenePause::HoldForMenu`); `ui/cheat_overlay.cpp` draws a copy.
+
+- Item ids are the row numbers of `ItTb.u16` (437). Groups follow the camp item
+  screen's own sorting (`sub_822E2430`: record +0x18 category, +0x1C kind). Key
+  items and magic books (category 3, kind 2, which teach on pickup) are left out.
+- EXP: `sub_823B3DD8(player, level)` is the total a level takes. Ranks:
+  `sub_823B4600(class, rank)` the SP, `sub_823B46E0(player, class, rank)` the
+  rebuild, as a heart item does it (`sub_82368680`), then `Player_RecalcParams`.
+- Accessories: `sub_82368D00(slot, id, player, 0)`, the equip screen's. The
+  story collars (201 to 204, fifth slot) are neither offered nor replaced.
+- Fast-forward repeats bdMainGameStep's update section (0x82126B78 to
+  0x82126C10) right after the wait for the Draw Thread, where nothing is being
+  drawn, with interpolation off and the 30 fps cap. Extra updates stop after
+  80 ms a frame. Each one costs a full update, so where that is ~30 ms (castle
+  street) there is almost nothing to gain.

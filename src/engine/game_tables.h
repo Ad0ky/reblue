@@ -10,6 +10,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include <rex/types.h>
 
@@ -36,6 +37,16 @@ public:
   // Empty when the table is not loaded or the id is not in it.
   std::string PhenomeName(u32 id) const;
   std::string ItemName(u32 id) const;
+
+  // One record of the phenome table, which is every item the inventory can
+  // hold. The id is the row number in the shipped ItTb.u16.
+  struct Item {
+    u32 id;
+    u32 category; // 0..2 used up, 3 growth, 4 accessory, above that key items
+    u32 kind;     // meaning depends on the category
+    std::string name; // UTF-8, in the active language
+  };
+  std::vector<Item> Items() const;
 
   // Engine address of the record, or zero.
   u32 PhenomeRecord(u32 id) const;

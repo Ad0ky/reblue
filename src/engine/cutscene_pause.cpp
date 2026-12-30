@@ -53,8 +53,15 @@ void CutscenePause::Resume() {
   active_.store(false, std::memory_order_relaxed);
 }
 
+void CutscenePause::HoldForMenu(bool hold) {
+  if (menuHold_.exchange(hold, std::memory_order_relaxed) == hold)
+    return;
+  audio::Playback::Get().SetPaused(hold);
+}
+
 bool CutscenePause::Holding() const {
-  return Frozen() || (movie_ && SofdecPlayer::Playing());
+  return frozen_.load(std::memory_order_relaxed) ||
+         (movie_ && SofdecPlayer::Playing());
 }
 
 } // namespace bd::engine

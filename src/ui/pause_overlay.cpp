@@ -54,6 +54,8 @@ void PauseOverlay::InitFonts(ImFontAtlas *atlas) {
                                        &cfg);
 }
 
+ImFont *PauseOverlay::Font() { return g_font; }
+
 void PauseOverlay::OnDraw(ImGuiIO &io) {
   if (!bd::engine::CutscenePause::Get().Active())
     return;

@@ -29,6 +29,10 @@ constexpr u32 kRecordId = 0x14;
 // is assumed to match, which is unverified.
 constexpr u32 kRecordName = 0x08;
 
+// sub_822E2430 sorts the camp item screen's tabs by these two.
+constexpr u32 kRecordCategory = 0x18;
+constexpr u32 kRecordKind = 0x1C;
+
 // A record count read while the engine is still filling the table can be
 // garbage. The shipped tables are on the order of a thousand rows.
 constexpr u32 kTableScanCap = 8192;
@@ -51,6 +55,29 @@ u32 FindRecord(u32 rootVA, u32 countVA, u32 stride, u32 id) {
       return rec;
   }
   return 0;
+}
+
+std::string Utf8At(u32 stringVA) {
+  std::string out;
+  if (!stringVA)
+    return out;
+  for (u32 i = 0; i < kMaxNameChars; ++i) {
+    const auto *ch = mem::try_at<const be_u16>(stringVA + i * 2);
+    const u16 c = ch ? static_cast<u16>(*ch) : 0;
+    if (!c)
+      break;
+    if (c < 0x80) {
+      out += static_cast<char>(c);
+    } else if (c < 0x800) {
+      out += static_cast<char>(0xC0 | (c >> 6));
+      out += static_cast<char>(0x80 | (c & 0x3F));
+    } else {
+      out += static_cast<char>(0xE0 | (c >> 12));
+      out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (c & 0x3F));
+    }
+  }
+  return out;
 }
 
 std::string NameAt(u32 record) {
@@ -85,6 +112,25 @@ GameTables &GameTables::Get() {
 u32 GameTables::PhenomeRecord(u32 id) const {
   return FindRecord(addr::kPhenomeTable, addr::kPhenomeTableCount,
                     kPhenomeStride, id);
+}
+
+std::vector<GameTables::Item> GameTables::Items() const {
+  std::vector<Item> out;
+  const u32 root = mem::try_load<u32>(addr::kPhenomeTable);
+  const u32 count = mem::try_load<u32>(addr::kPhenomeTableCount);
+  if (!root || !count || count > kTableScanCap)
+    return out;
+  out.reserve(count);
+  for (u32 i = 0; i < count; ++i) {
+    const u32 rec = root + i * kPhenomeStride;
+    Item item{mem::try_load<u32>(rec + kRecordId),
+              mem::try_load<u32>(rec + kRecordCategory),
+              mem::try_load<u32>(rec + kRecordKind),
+              Utf8At(mem::try_load<u32>(rec + kRecordName))};
+    if (item.id && !item.name.empty())
+      out.push_back(std::move(item));
+  }
+  return out;
 }
 
 u32 GameTables::ItemRecord(u32 id) const {

@@ -21,7 +21,14 @@ public:
 
   bool Active() const { return active_.load(std::memory_order_relaxed); }
 
-  bool Frozen() const { return frozen_.load(std::memory_order_relaxed); }
+  bool Frozen() const {
+    return frozen_.load(std::memory_order_relaxed) ||
+           menuHold_.load(std::memory_order_relaxed);
+  }
+
+  // The cheats menu is open: the game stands still and silent, without the
+  // paused notice. Only while no pause is active.
+  void HoldForMenu(bool hold);
 
   bool Available() const;
   void Toggle();
@@ -36,6 +43,7 @@ private:
 
   std::atomic<bool> active_{false};
   std::atomic<bool> frozen_{false};
+  std::atomic<bool> menuHold_{false};
   SofdecPlayer movie_;
 };
 

@@ -373,6 +373,7 @@ void ReblueApp::OnCreateDialogs(rex::ui::ImGuiDrawer *drawer) {
 
   fade_overlay_ = std::make_unique<bd::ui::FadeOverlay>(drawer);
   pause_overlay_ = std::make_unique<bd::ui::PauseOverlay>(drawer);
+  cheat_overlay_ = std::make_unique<bd::ui::CheatOverlay>(drawer);
 
   rex::ui::UnregisterBind("bind_debug_overlay");
   if (!bd::Settings::Get().Devmode()) {

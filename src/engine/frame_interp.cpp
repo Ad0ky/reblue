@@ -7,6 +7,7 @@
  * @license   BSD 3-Clause License
  *            See LICENSE file in the project root for full license text.
  */
+#include "engine/fast_forward.h"
 #include "engine/frame_interp.h"
 #include <rex/cvar.h>
 
@@ -3898,6 +3899,8 @@ REX_HOOK_RAW(sub_8246B5A8) {
     }
   }
   REBLUE_HOT_CALL(sub_8246B5A8)(ctx, base);
+  if (!bd::engine::IsRenderThread())
+    bd::engine::fast_forward::RunExtraUpdates(ctx, base);
 }
 
 namespace bd::engine {

@@ -1694,3 +1694,70 @@ decline.es = "Ahora no"
 decline.fr = "Plus tard"
 decline.it = "Più tardi"
 decline.po = "Agora Não"
+
+[cheats]
+help.us = "L1/R1: page    D-pad: choose and change    A: apply    B: back"
+cancel.us = "Cancel"
+nothing.us = "(nothing)"
+worn.us = "worn"
+character.us = "Character"
+not_joined.us = "Not in the party yet"
+fast_forward.us = "Fast-forward (ZL / LT)"
+fast_forward_mode.us = "Fast-forward trigger"
+fast_forward_rate.us = "Fast-forward speed"
+memory_edits.us = "Allow memory edits"
+gold_add.us = "Add 100,000 gold"
+gold_set.us = "Set gold to 9,999,999"
+heal_party.us = "Heal the party"
+restore.us = "Restore HP and MP"
+hp_mp.us = "HP {}/{}   MP {}/{}"
+exp.us = "EXP to the next level (Lv {}, now {}%)"
+max_level.us = "highest level"
+shadow_rank.us = "{} rank (now {})"
+item_group.us = "Items"
+quantity.us = "Quantity"
+set_all.us = "Set all of them to {}"
+slot.us = "Slot {}"
+
+[cheats.tab]
+quick.us = "Quick tools"
+characters.us = "Characters"
+inventory.us = "Inventory"
+equipment.us = "Equipment"
+
+[cheats.mode]
+hold.us = "While held"
+toggle.us = "On and off"
+
+[cheats.group]
+consumables.us = "Consumables"
+growth.us = "Elixirs and hearts"
+accessories.us = "Accessories"
+
+[cheats.shadow]
+white_magic.us = "White Magic"
+black_magic.us = "Black Magic"
+support_magic.us = "Support Magic"
+barrier_magic.us = "Barrier Magic"
+sword_master.us = "Sword Master"
+monk.us = "Monk"
+guardian.us = "Guardian"
+assassin.us = "Assassin"
+generalist.us = "Generalist"
+
+[cheats.ask]
+edits.us = "This changes your game data, and your save when you save. Allow it?"
+set_all.us = "Set every item of this kind to {}?"
+
+[cheats.status]
+edits_off.us = "Turn on Allow memory edits (Quick tools) first."
+no_game.us = "Load a game first."
+in_battle.us = "Not during a battle."
+story.us = "The story put this one on. It stays."
+refused.us = "The game did not take it."
+no_fit.us = "It does not go with what is already worn."
+done.us = "Done."
+gold.us = "Gold: {}"
+healed.us = "{} healed."
+item.us = "{}: {}. Sort the inventory in the game to see it."
+items.us = "{} items set. Sort the inventory in the game to see them."

@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include "ui/cheat_overlay.h"
 #include "ui/pause_overlay.h"
 #include "ui/screen_fade.h"
 #include "ui/settings.h"

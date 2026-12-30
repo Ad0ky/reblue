@@ -29,6 +29,9 @@ float Alpha();
 
 u64 TickCount();
 
+// Fast-forward ran one more tick within this frame.
+void CountExtraTick();
+
 double TicksPerSecond();
 
 double FrameTime();

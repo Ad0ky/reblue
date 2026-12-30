@@ -11,6 +11,7 @@
 
 #include <rex/ui/imgui_dialog.h>
 
+struct ImFont;
 struct ImFontAtlas;
 struct ImGuiIO;
 
@@ -26,6 +27,7 @@ public:
   ~PauseOverlay();
 
   static void InitFonts(ImFontAtlas *atlas);
+  static ImFont *Font(); // null until InitFonts
 
 protected:
   void OnDraw(ImGuiIO &io) override;

@@ -12,6 +12,7 @@
 
 #include "engine/battle_task.h"
 #include "engine/cutscene_pause.h"
+#include "engine/fast_forward.h"
 #include "engine/frame_interp.h"
 #include "engine/hud_fade.h"
 #include "engine/input/dispatch.h"
@@ -23,6 +24,7 @@ REX_HOOK_RAW(bdMainGameStep) {
   bd::engine::BattleTask::OnBattleGameStep();
   bd::engine::HudFade::Get().Poll();
   bd::engine::CutscenePause::Get().Poll();
+  bd::engine::fast_forward::StepBegin(ctx.r3.u32);
   __imp__bdMainGameStep(ctx, base);
   bd::engine::FrameProfileStepEnd();
   bd::engine::RunDispatch();

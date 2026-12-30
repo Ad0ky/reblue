@@ -3,6 +3,7 @@
 #include <rex/types.h>
 
 #include "core/memory_helpers.h"
+#include "engine/cheat_menu.h"
 #include "engine/cutscene_pause.h"
 #include "engine/input/action_state.h"
 #include "engine/input/actions.h"
@@ -160,7 +161,7 @@ void StoreWord(u32 va, u32 value, u32 claimed) {
   mem::try_store<u32>(va, kept | value);
 }
 
-void WritePadZero(bool route) {
+void WritePadZero(bool route, PPCContext &ctx, u8 *base) {
   if (!route) {
     g_driving = false;
     return;
@@ -171,13 +172,14 @@ void WritePadZero(bool route) {
     return;
 
   InputSources::Get().Sample(addr::kPadZeroBlock);
+  const bool cheats = CheatMenu::Get().Poll(ctx, base);
   ButtonMap::Get().Rebuild();
   InputActions::Get().Resolve();
 
   AxisState axes = ResolveAxes();
   PadWords words = ResolveWords();
   AddStickDirections(axes, words);
-  if (CutscenePause::Get().Active()) {
+  if (cheats || CutscenePause::Get().Active()) {
     axes = AxisState{};
     words = PadWords{.claimed = ~0u};
   }
@@ -211,5 +213,5 @@ void WritePadZero(bool route) {
 REX_HOOK_RAW(bdPadInputPoll) {
   const bool route = REXCVAR_GET(bd_input_bindings);
   __imp__bdPadInputPoll(ctx, base);
-  bd::engine::WritePadZero(route);
+  bd::engine::WritePadZero(route, ctx, base);
 }

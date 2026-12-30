@@ -87,6 +87,17 @@ Most options are in the game's own **Settings** menu. On the Switch it leaves ou
 
 The [installation guide](docs/INSTALL-SWITCH.md#settings) explains the release's `reblue.toml`.
 
+## Cheats
+
+Press **both sticks (L3 + R3)** to open the cheats menu. The game stands still while it is open; L/R change the page, and B or L3 + R3 closes it. `bd_cheats = false` in `reblue.toml` turns the shortcut off.
+
+- **Quick tools:** fast-forward with ZL (while held, or on and off) at 2, 3, 4, 6 or 8 times, kept in `reblue.toml`; add 100,000 gold, set it to 9,999,999, heal the party. While fast-forward is on, ZL doesn't reset the camera. The number on screen is the speed really reached: the CPU sets the limit, so crowded places gain little. Music and voices keep their normal speed.
+- **Characters:** restore HP and MP, set the EXP progress to the next level (0 to 99%, not the level), and set the rank of each shadow the character has.
+- **Inventory:** set 1, 10, 50 or 99 of an item, or of a whole group. Sort the inventory in the game to see them. Key items and magic books are left out.
+- **Equipment:** put any accessory that fits on a slot, owned or not. What was worn goes to the inventory.
+
+Everything but fast-forward needs **Allow memory edits**, which is off at every start. Keep a copy of your save first: edits stay in the game you save.
+
 ## Reporting a problem
 
 [Open an issue](https://github.com/Ad0ky/reblue/issues) with:

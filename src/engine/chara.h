@@ -251,6 +251,7 @@ public:
 
   CharaStats Stats() const;
   u32 StatusFlags() const;
+  bool ClearStatus(CharaStatus bit);
   bool HasStatus(CharaStatus bit) const;
 
   // 0..kResistImmune, above which the matching status cannot be applied.
@@ -296,12 +297,15 @@ public:
 
   u32 Level() const;
   u32 Exp() const;
+  bool SetExp(u32 v); // the stored total only: no level-up
   u32 EquipCount() const;
   u32 Equipment(u32 slot) const;
   u32 UnlockedClasses() const; // ClassBit(CharaClass) per unlocked job
   bool IsClassUnlocked(CharaClass c) const;
   u32 ClassRank(CharaClass c) const;
   u32 ClassSP(CharaClass c) const;
+  bool SetClassSP(CharaClass c, u32 v); // the stored total only
+  u32 ParamsAddress() const; // what Player_RecalcParams takes second
 
   // The stat block every class record is raised against, index below
   // kCharaBlockStatCount.

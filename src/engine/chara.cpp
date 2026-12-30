@@ -417,6 +417,15 @@ u32 Chara::StatusFlags() const {
   return self ? static_cast<u32>(self->params.statusFlags) : 0;
 }
 
+bool Chara::ClearStatus(CharaStatus bit) {
+  auto *self = Self<Chara_t>();
+  if (!self)
+    return false;
+  self->params.statusFlags =
+      static_cast<u32>(self->params.statusFlags) & ~StatusBit(bit);
+  return true;
+}
+
 bool Chara::HasStatus(CharaStatus bit) const {
   return engine::HasStatus(StatusFlags(), bit);
 }
@@ -530,6 +539,27 @@ u32 Player::Level() const {
 u32 Player::Exp() const {
   const auto *self = Self<PlayerChara_t>();
   return self ? static_cast<u32>(self->exp) : 0;
+}
+
+bool Player::SetExp(u32 v) {
+  auto *self = Self<PlayerChara_t>();
+  if (!self)
+    return false;
+  self->exp = v;
+  return true;
+}
+
+bool Player::SetClassSP(CharaClass c, u32 v) {
+  auto *self = Self<PlayerChara_t>();
+  if (!self)
+    return false;
+  self->classes[static_cast<u32>(c)].sp = v;
+  return true;
+}
+
+u32 Player::ParamsAddress() const {
+  const u32 address = Address();
+  return address ? address + static_cast<u32>(offsetof(Chara_t, params)) : 0;
 }
 
 u32 Player::EquipCount() const {
