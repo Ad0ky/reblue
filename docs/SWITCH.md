@@ -1880,9 +1880,9 @@ set the frame there. At 720p the route's mean is 28.2 fps.
 ## Upstream again: all fixes up to 1.6.0, and the 1.7.0 development branch (2027-01-01)
 
 Base: 1.3.1 (85aae68). Read: commit messages of everything to `09fe620`, the code of
-the ones below. Nothing taken yet.
+the ones below. What was taken is in the next section.
 
-- Crash fixes we lack: `04b8452` (an event actor released after the character it
+- Crash fixes we lacked (taken): `04b8452` (an event actor released after the character it
   borrowed was destroyed, upstream issue #155) and `d4b183b` (walking the children of a
   released event, #158; frame interpolation code only). The addresses of the first exist
   here unchanged. Not shown to be the Undersea Caverns crash.
@@ -1894,3 +1894,29 @@ the ones below. Nothing taken yet.
 - `614d3fa`, native sphere test: not in the profiles of the slow windows.
 - `d527722`, `a3e9cf7`, `106fcf6`, `e7b583f`, `46da24c`: repeated state, constants,
   pipeline binds and registry lookups skipped. Done here in our own way.
+
+## Version 1.4.0: what came over from upstream's 1.4 to 1.6 (2027-01-01)
+
+A full merge was tried in a copy: 74 conflicts in re:Blue, 99 in the SDK (1.6.0 needs
+ReXGlue 0.15, which moved or rewrote most of what the Switch layer sits on). So the base
+stays 1.3.1 and these came over by hand:
+
+| Upstream | Here |
+|---|---|
+| `04b8452` | `bdCharaConstructedHook`, `bdCharaDestroyedHook`, `bdEventActorReleaseDestroyedHook` (`config/hooks/iss_event.toml`, `engine/chara.cpp`): an event actor whose borrowed character is already destroyed is released without writing to it. Logs `[event] actor ... released after its character ... was destroyed` when it happens |
+| `d4b183b` | `frame_interp.cpp`: the children of a released event are not walked |
+| `afe0b7b` | `config/functions.toml`: the `__finally` parts of `crt_write` and the three heap functions share their caller's registers. They ran with r30 and r31 zero, so the C library's `_write` unlocked file 0 and not the file it had locked. The heap ones are replaced by the SDK's and never run |
+| `7ed2424` | `input_sources.cpp`: one round deadzone for the left stick, from its raw values |
+| `76d0674` | `hooks/tweaks.cpp`: what the bloom and reflection hooks remember by address starts over at a stage load and unload |
+| `39b3f33`, `d66fd5d` | `vfs`: a cached read keeps the revision of its own snapshot; a stored record larger than its bytes is refused |
+| `3ebff8b`, `085c95d`, `32607c5`, `ca65c0a` | settings menu: a fresh layout at each opening, sounds, slider ends |
+
+Looked at and not needed: `82dccde` (acquire only for a frame that presents: done here in
+November), `6897a8c` (full-screen views at the render size: `ScaleDesignDims` does it),
+`ddb8730` (loading screen: the fade is tested here), `8c33523`, `8ee0004`, `4e76406`
+(host scaling, not in this base), `ec95e19`, `dfd88f8`, `e0e8533` (console output or the
+same offsets).
+
+The code generator was run on both configs: outside the functions above only the names of
+`crt_write` and the `__finally` parts change, and no function moves to another file, so
+the PGO profile stays valid.

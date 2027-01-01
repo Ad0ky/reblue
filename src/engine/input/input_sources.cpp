@@ -1,5 +1,8 @@
 #include "engine/input/input_sources.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <rex/ui/virtual_key.h>
 
 #include "core/memory_helpers.h"
@@ -62,6 +65,28 @@ bool MouseTaken(const Source &source) {
   return IsMouse(source) && HostOverlayOwnsPointer();
 }
 
+// The engine cuts each axis of a stick at its own deadzone, so a tilt close to
+// an axis loses the other one and the character snaps to eight ways. The left
+// stick is converted from its raw values instead, with one round deadzone of
+// the same size and range (bdPadStickAxisNormalize's). Upstream 7ed2424.
+constexpr u32 kPadRawBlock = 0x82DDA750; // XINPUT_GAMEPAD as the engine got it
+constexpr u32 kPadRawLeftX = 0x04;
+constexpr u32 kPadRawLeftY = 0x06;
+constexpr f32 kStickDeadzone = 9830.1006f;
+constexpr f32 kStickRange = 22937.0f;
+
+void LeftStickRadial(f32 x, f32 y, f32 &out_x, f32 &out_y) {
+  const f32 len = std::sqrt(x * x + y * y);
+  if (len <= kStickDeadzone) {
+    out_x = 0.0f;
+    out_y = 0.0f;
+    return;
+  }
+  const f32 magnitude = std::min((len - kStickDeadzone) / kStickRange, 1.0f);
+  out_x = x / len * magnitude;
+  out_y = y / len * magnitude;
+}
+
 int PadAxisBase(const Source &source) {
   return static_cast<AxisPair>(source.code) == AxisPair::Right ? 2 : 0;
 }
@@ -79,6 +104,10 @@ void InputSources::Sample(u32 padBlock) {
     padAnalog_[i] =
         mem::try_load<f32>(padBlock + kPadAnalogOffset[i], padAnalog_[i]);
   }
+  if (mem::try_load<u8>(padBlock) != 0)
+    LeftStickRadial(mem::load<i16>(kPadRawBlock + kPadRawLeftX),
+                    mem::load<i16>(kPadRawBlock + kPadRawLeftY), padAnalog_[0],
+                    padAnalog_[1]);
 
   wheel_ = platform::Mouse().WheelDetents();
 }

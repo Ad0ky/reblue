@@ -161,7 +161,7 @@ bool ConfigMenu::SetRowFromPointer(int row, f32 x, bool dragging) {
 
     if (ui == RowUi::Slider || ui == RowUi::SliderSteps) {
         double fraction = 0.0;
-        if (!SettingItemTemplate::SliderFractionAt(x, fraction))
+        if (!SettingItemTemplate::SliderFractionAt(x, dragging, fraction))
             return false;
 
         if (ui == RowUi::Slider) {
@@ -258,9 +258,8 @@ void ConfigMenu::HandleSettings() {
     dir = repeat;
 
   if (dir != 0) {
-    if (SettingsDisabled(page, cursor)) {
-        sfx::Play(sfx::kDisabled);
-    }
+    if (SettingsDisabled(page, cursor) && repeat == 0)
+      sfx::Play(sfx::kDisabled);
 
     if (CycleSetting(page, cursor, dir)) {
       sfx::Play(sfx::kCursor);

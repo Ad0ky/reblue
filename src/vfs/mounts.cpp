@@ -97,6 +97,11 @@ constexpr u32 kEntryAlias = 1u << 1; // a second name for a record listed by its
 // A record's bytes, given what the archive holds for it.
 std::vector<u8> Inflate(std::vector<u8> packed, u32 size, bool compressed) {
   if (!compressed) {
+    if (size > packed.size()) {
+      BD_WARN("[vfs] record claims {} bytes from {} stored, refusing it", size,
+                 packed.size());
+      return {};
+    }
     packed.resize(size);
     return packed;
   }

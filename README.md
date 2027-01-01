@@ -25,18 +25,20 @@ A homebrew build of re:Blue for Switch consoles running custom firmware (Atmosph
 
 You need your own Blue Dragon discs. This project contains no game files.
 
+Version 1.4.0 (the Switch version's own number) is built on the PC version 1.3.1 and brings over fixes of the PC versions 1.4 to 1.6 that matter on the Switch: two crashes around cutscenes, a file lock that was never released, a round deadzone for the left stick, and the sizes of reflections and bloom after a change of area. The new features of the PC versions 1.4 to 1.6 are not in it yet.
+
 > **Experimental.** The game is playable, but expect rough edges: report crashes, missing effects or anything that looks or sounds different from the Xbox 360 ([how](#reporting-a-problem)).
 
 ## Performance
 
-Measured at the Switch's **stock clocks** (CPU 1020 MHz, GPU 460 MHz) in handheld mode, with the scene rendered at 960×540:
+Measured at the Switch's **stock clocks** (CPU 1020 MHz, GPU 460 MHz) in handheld mode. The castle street runs about as fast at 1280×720 as at 960×540:
 
 | Scene | Frame rate at stock clocks |
 | :--- | ---: |
 | Most of the field, towns and dungeons | **25–30 FPS**, the game's cap is 30 |
-| The castle town's main street, with its crowd | **19–23 FPS** (16–18 before 1.3.6) |
+| The castle town's main street, with its crowd | **22–24 FPS** (19–20 in 1.3.6) |
 
-Entering a new area can hitch for a moment while its files load. The castle town's main street is limited by both the GPU (about 1.6 million vertices a frame) and the CPU (the animation of its many characters), now about equally. Work on both continues.
+Entering a new area can hitch for a moment while its files load. The castle town's main street is limited by the CPU: it issues more than 4,000 draws a frame there. A lower resolution helps in the places that are already close to 30, not in that street.
 
 After an update, the first area load can freeze for a few seconds while the console compiles the new shaders once; they are kept in the shader cache.
 

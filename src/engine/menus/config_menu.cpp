@@ -243,7 +243,7 @@ void ConfigMenu::Create(Task parent, Surface surface, PPCFunc *parentUpdate) {
   glyph_gen_ = 0;
   ResetMenus();
 
-  task_ = D2AnimeTask::Load(parent, "d2anime\\modmgr\\L_modmgr.csv",
+  task_ = D2AnimeTask::Load(parent, ConfigLayoutPath().c_str(),
                             D2AnimeTask::Reveal::Held);
   if (!task_) {
     BD_ERROR("[config] LoadAsync failed");

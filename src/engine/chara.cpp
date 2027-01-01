@@ -8,7 +8,13 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <mutex>
+#include <unordered_set>
 
+#include <rex/hook.h>
+#include <rex/ppc.h>
+
+#include "core/logging.h"
 #include "core/memory_helpers.h"
 
 namespace bd::engine {
@@ -305,6 +311,29 @@ std::vector<Chara::EffectEntry> ReadEffects(const mem::GuestVec<T> &vec) {
     out.push_back(ToEntry(vec[i]));
   return out;
 }
+
+// An event actor's hold on a character. owns is zero when the character is
+// borrowed from the field or the party.
+struct EvtChara_t {
+  /* 0x00 */ be_u32 vtable;
+  /* 0x04 */ be_u32 chara;
+  /* 0x08 */ be_u32 owns;
+};
+static_assert(offsetof(EvtChara_t, chara) == 0x04);
+static_assert(offsetof(EvtChara_t, owns) == 0x08);
+
+struct EvtActor_t {
+  /* 0x00 */ u8 _pad00[0x88];
+  /* 0x88 */ be_u32 borrowedTask;
+  /* 0x8C */ be_u32 fieldTask;
+  /* 0x90 */ be_u32 evtChara;
+};
+static_assert(offsetof(EvtActor_t, fieldTask) == 0x8C);
+static_assert(offsetof(EvtActor_t, evtChara) == 0x90);
+
+// Characters destroyed and not built again at the same address.
+std::mutex g_destroyed_charas_mutex;
+std::unordered_set<u32> g_destroyed_charas;
 
 } // namespace
 
@@ -679,3 +708,38 @@ u32 Enemy::NextInGroupOffset() {
 }
 
 } // namespace bd::engine
+
+// Chara__ctor and the destructor.
+void bdCharaConstructedHook(PPCRegister &r31) {
+  std::lock_guard lock(bd::engine::g_destroyed_charas_mutex);
+  bd::engine::g_destroyed_charas.erase(r31.u32);
+}
+
+void bdCharaDestroyedHook(PPCRegister &r31) {
+  std::lock_guard lock(bd::engine::g_destroyed_charas_mutex);
+  bd::engine::g_destroyed_charas.insert(r31.u32);
+}
+
+// The release of an event actor (r31) writes to the character it borrowed, and
+// crashes when that was destroyed first. True skips it (upstream 04b8452).
+bool bdEventActorReleaseDestroyedHook(PPCRegister &r31) {
+  auto *actor = bd::mem::try_at<bd::engine::EvtActor_t>(r31.u32);
+  if (!actor)
+    return false;
+  const auto *holder =
+      bd::mem::try_at<const bd::engine::EvtChara_t>(actor->evtChara);
+  if (!holder || static_cast<u32>(holder->owns) != 0)
+    return false;
+  const u32 chara = holder->chara;
+  {
+    std::lock_guard lock(bd::engine::g_destroyed_charas_mutex);
+    if (!bd::engine::g_destroyed_charas.contains(chara))
+      return false;
+  }
+  BD_INFO("[event] actor {:08X} released after its character {:08X} was "
+          "destroyed (borrowed {:08X}, field {:08X})",
+          r31.u32, chara, static_cast<u32>(actor->borrowedTask),
+          static_cast<u32>(actor->fieldTask));
+  actor->fieldTask = 0u;
+  return true;
+}

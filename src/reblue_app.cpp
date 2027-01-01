@@ -45,6 +45,7 @@
 #include "engine/engine.h"
 #include "generated/reblue_init.h"
 #include "gpu/gpu.h"
+#include "gpu/hooks/tweaks.h"
 #include "installer/installer.h"
 #include "platform/platform.h"
 #include "platform/switch_tuning.h"
@@ -280,6 +281,7 @@ void ReblueApp::OnPostInitLogging() {
 
   bd::engine::Achievements::Init();
   bd::engine::Gimmicks::Get().Init();
+  bd::gpu::WatchStageChanges();
 
   // Switch: the handheld GPU profile (460.8 MHz), once the config is loaded.
   bd::platform::ApplySwitchClocks();

@@ -50,6 +50,9 @@ DlcDetailTemplate s_dlc_detail_tpl;
 SettingItemTemplate s_setting_item_tpl;
 KeybindItemTemplate s_keybind_item_tpl;
 LanguageItemTemplate s_lang_item_tpl;
+// The engine caches a loaded file by name until a later sweep, so each open
+// publishes the layout under a new one.
+u32 s_layout_generation = 0;
 bool s_dlc_changed = false;
 bool s_languages_changed = false;
 
@@ -126,7 +129,15 @@ void ResetLanguageProgress() {
 
 constexpr const char *kMenuMount = "ui:config-menu";
 
+std::string LayoutName() {
+  return "l_modmgr_" + std::to_string(s_layout_generation) + ".csv";
+}
+
 } // namespace
+
+std::string ConfigLayoutPath() {
+  return "d2anime\\modmgr\\" + LayoutName();
+}
 
 void RegisterVFS(ConfigMenu::Surface surface) {
   const bool inGame = surface == ConfigMenu::Surface::InGame;
@@ -158,7 +169,8 @@ void RegisterVFS(ConfigMenu::Surface surface) {
   // Providers run per read, so each CSV reflects the layout state at that
   // moment. Nothing here needs re-registering when the data behind it changes.
   LayoutMount mount("d2anime\\modmgr\\");
-  mount.Add("l_modmgr.csv", &s_config_layout)
+  ++s_layout_generation;
+  mount.Add(LayoutName().c_str(), &s_config_layout)
       .Add("l_modmgr_info.csv", &s_mod_item_tpl)
       .Add("l_modmgr_detail.csv", &s_detail_tpl)
       .Add("l_modmgr_section.csv", &s_section_tpl)
@@ -428,9 +440,10 @@ void ToggleDLC(int index) {
   if (index < 0 || index >= static_cast<int>(dlc.Count()))
     return;
   if (dlc.SetEnabled(static_cast<size_t>(index),
-                     !dlc.IsEnabled(static_cast<size_t>(index))))
+                     !dlc.IsEnabled(static_cast<size_t>(index)))) {
     s_dlc_changed = true;
     sfx::Play(sfx::kToggle);
+  }
 }
 
 bool IsDLCEnabled(int index) {

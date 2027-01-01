@@ -12,6 +12,7 @@
 #include "gpu/hooks/tweaks.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <unordered_map>
 
@@ -38,8 +39,23 @@ constexpr u32 kOpaqueBlackArgb = 0xFF000000u;
 constexpr u32 kBloomPoolSlotDims[] = {0x30A8, 0x30F4};
 constexpr u32 kDOFPoolSlotDims[] = {0x268, 0x318};
 
+// Counts stage loads and unloads (the game's thread). A new stage builds the
+// bloom and reflection objects at their stock sizes, maybe at the same
+// addresses, so what the two hooks below remember by address starts over.
+std::atomic<u32> g_stage_epoch{0};
+
+template <class Map> void ClearOnStageChange(Map &cache, u32 &seen) {
+  const u32 epoch = g_stage_epoch.load(std::memory_order_relaxed);
+  if (seen == epoch)
+    return;
+  seen = epoch;
+  cache.clear();
+}
+
 bool PostQualityChanged(u32 owner) {
   static std::unordered_map<u32, bd::gpu::PostQuality> applied;
+  static u32 seen = 0;
+  ClearOnStageChange(applied, seen);
   const bd::gpu::PostQuality quality = bd::gpu::Settings::Get().PostQuality();
   auto &entry = applied.try_emplace(owner, quality).first->second;
   if (entry == quality)
@@ -104,6 +120,17 @@ f32 SceneRenderScale() {
   return rate > 0.0f ? rate : 1.0f;
 }
 
+void WatchStageChanges() {
+  bd::engine::Events::Subscribe<bd::engine::StageLoaded>(
+      [](const bd::engine::StageLoaded &) {
+        g_stage_epoch.fetch_add(1, std::memory_order_relaxed);
+      });
+  bd::engine::Events::Subscribe<bd::engine::StageUnloading>(
+      [](const bd::engine::StageUnloading &) {
+        g_stage_epoch.fetch_add(1, std::memory_order_relaxed);
+      });
+}
+
 } // namespace bd::gpu
 
 bool bdSceneTilingSuppressHook() { return true; }
@@ -143,6 +170,8 @@ void bdReflectionResolutionScaleHook(PPCRegister &r31) {
   info->width = width;
 
   static std::unordered_map<u32, u32> forced;
+  static u32 seen = 0;
+  ClearOnStageChange(forced, seen);
   u32 &last = forced[r31.u32];
   if (last != width) {
     last = width;

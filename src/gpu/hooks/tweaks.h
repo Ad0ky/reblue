@@ -45,4 +45,8 @@ f64 ShadowCoverageScale();
 
 f32 SceneRenderScale();
 
+// After each stage load and unload, the bloom and reflection hooks forget the
+// sizes they set (a new stage builds those objects at their stock sizes).
+void WatchStageChanges();
+
 } // namespace bd::gpu

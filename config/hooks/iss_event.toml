@@ -15,3 +15,24 @@ address = 0x823F5D9C
 name = "bdEventSceneDestroyedHook"
 registers = ["r31"]
 after_instruction = false
+
+# Characters built and destroyed, and the release of an event actor whose
+# borrowed character is gone (bodies in src/engine/chara.cpp).
+[[midasm_hook]]
+address = 0x822B7EB8
+name = "bdCharaConstructedHook"
+registers = ["r31"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x822B7FEC
+name = "bdCharaDestroyedHook"
+registers = ["r31"]
+after_instruction = false
+
+[[midasm_hook]]
+address = 0x82408E50
+name = "bdEventActorReleaseDestroyedHook"
+registers = ["r31"]
+after_instruction = false
+jump_address_on_true = 0x82409640
