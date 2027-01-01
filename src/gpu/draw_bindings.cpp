@@ -37,7 +37,7 @@ void Video::SetTexture(u32 index, GuestTexture *texture) {
   if (texture == nullptr)
     return;
   auto &s = state();
-  std::lock_guard lock(s.mutex);
+  BatchLock lock(s.mutex);
   if (texture->texture) {
     BindTextureSRVLocked(s, texture);
     // SharedConstants substitution samples the source as a Texture2D, which an
@@ -53,25 +53,25 @@ void Video::SetTexture(u32 index, GuestTexture *texture) {
 
 void Video::SetVertexShader(GuestShader *shader) {
   auto &s = state();
-  std::lock_guard lock(s.mutex);
+  BatchLock lock(s.mutex);
   s.vertex_shader = shader;
 }
 
 void Video::SetPixelShader(GuestShader *shader) {
   auto &s = state();
-  std::lock_guard lock(s.mutex);
+  BatchLock lock(s.mutex);
   s.pixel_shader = shader;
 }
 
 void Video::SetVertexDeclaration(GuestVertexDeclaration *decl) {
   auto &s = state();
-  std::lock_guard lock(s.mutex);
+  BatchLock lock(s.mutex);
   s.vertex_declaration = decl;
 }
 
 void Video::SetIndices(GuestBuffer *indices) {
   auto &s = state();
-  std::lock_guard lock(s.mutex);
+  BatchLock lock(s.mutex);
   s.index_buffer = indices;
   plume::RenderBufferReference new_buffer{};
   u32 new_size = 0;
@@ -118,7 +118,7 @@ void Video::SetVertexStream(u32 slot, plume::RenderBufferReference buffer,
   if (slot >= 16)
     return;
   auto &s = state();
-  std::lock_guard lock(s.mutex);
+  BatchLock lock(s.mutex);
   // Expanding the dirty range only on a real change lets FlushRenderState skip
   // the per-draw 16-slot setVertexBuffers, and bind just [first, last] when
   // something did move.

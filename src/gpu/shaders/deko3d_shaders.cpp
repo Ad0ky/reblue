@@ -129,13 +129,17 @@ bool Deko3DHostShaderBlob(const char *name, const void *&data, size_t &size) {
 }
 
 bool Deko3DBuiltinDksh(unsigned uam_flags, std::vector<uint8_t> &records) {
-  if (g_deko3dDkshCount == 0 || uam_flags != g_deko3dDkshFlags)
+  const Deko3DDkshSet *set = nullptr;
+  for (size_t i = 0; i < g_deko3dDkshSetCount; ++i)
+    if (g_deko3dDkshSets[i].flags == uam_flags)
+      set = &g_deko3dDkshSets[i];
+  if (!set || set->count == 0)
     return false;
-  records.resize(g_deko3dDkshSize);
-  mz_ulong n = mz_ulong(g_deko3dDkshSize);
-  const int rc = mz_uncompress(records.data(), &n, g_deko3dDkshCompressed, mz_ulong(g_deko3dDkshCompressedSize));
-  if (rc != MZ_OK || n != g_deko3dDkshSize) {
-    BD_ERROR("deko3d: the build's DKSH cache did not unpack ({}, {} of {} bytes)", rc, size_t(n), g_deko3dDkshSize);
+  records.resize(set->size);
+  mz_ulong n = mz_ulong(set->size);
+  const int rc = mz_uncompress(records.data(), &n, set->compressed, mz_ulong(set->compressedSize));
+  if (rc != MZ_OK || n != set->size) {
+    BD_ERROR("deko3d: the build's DKSH cache did not unpack ({}, {} of {} bytes)", rc, size_t(n), set->size);
     records.clear();
     return false;
   }

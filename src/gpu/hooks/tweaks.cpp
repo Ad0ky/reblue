@@ -216,6 +216,15 @@ void bdDOFStrengthScaleHook(PPCRegister &r11) {
     *y = static_cast<f32>(static_cast<f32>(*y) * std::sqrt(strength));
 }
 
+// Whether the post chain runs its depth of field (the byte it tests against 1;
+// off, it goes on to the bloom, as in the game's scenes without the effect).
+// At strength 0 the last shader gives back the scene it reads, so the blurred
+// copies, that pass and its resolve into the same texture are left out.
+void bdDOFEnabledHook(PPCRegister &r11) {
+  if (!(bd::gpu::Settings::Get().DOFStrength() > 0.0))
+    r11.u64 = 0;
+}
+
 void bdGaussianBlurTapStepHook(PPCRegister &f0, PPCRegister &f13,
                                PPCRegister &r28) {
   if (r28.u32 != kSsScatterBlurEA)

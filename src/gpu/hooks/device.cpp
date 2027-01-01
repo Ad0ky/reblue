@@ -11,6 +11,7 @@
  * @license   BSD 3-Clause License
  *            See LICENSE file in the project root for full license text.
  */
+#include <atomic>
 #include <cstring>
 
 #include <rex/hook.h>
@@ -22,6 +23,7 @@
 #include "core/hooks.h"
 #include "core/logging.h"
 #include "core/memory_helpers.h"
+#include "engine/draw_prefetch.h"
 #include "engine/engine.h"
 #include "engine/frame_interp.h"
 #include "engine/visibility.h"
@@ -82,12 +84,20 @@ u32 D3DDevice_Swap_hook(u32 /*device*/, u32 front_buffer_va,
   return 0;
 }
 
+// The queries begun, by the game and by the render thread. The count only
+// changes when one begins (Occlusion::Begin reads back an earlier frame's).
+std::atomic<u32> g_queries_issued{0}, g_queries_begun{0};
+
 u32 D3DQuery_Issue_hook(u32 /*pThis*/, u32 dwIssueFlags) {
   // X360 D3DISSUE_BEGIN=2, D3DISSUE_END=1. bdLightScatterDraw brackets the sun
   // occlusion test quad, so drive the GPU occlusion counter and the lens flare
   // fades behind geometry. See Occlusion::Begin/End.
   if (dwIssueFlags == 2) {
-    bd::gpu::rq::Run([] { bd::gpu::Occlusion::Begin(); });
+    g_queries_issued.fetch_add(1, std::memory_order_relaxed);
+    bd::gpu::rq::Run([] {
+      bd::gpu::Occlusion::Begin();
+      g_queries_begun.fetch_add(1, std::memory_order_release);
+    });
   } else if (dwIssueFlags == 1) {
     bd::gpu::rq::Run([] { bd::gpu::Occlusion::End(); });
   }
@@ -100,7 +110,10 @@ u32 D3DQuery_GetData_hook(u32 /*pThis*/, rex::MappedPtr<u8> pData, u32 size,
   // from dword[0] (low) + dword[3] (high), /16384.0 (128x128 test quad) -> 0..1
   // fraction-of-sun-visible scaling the lens flare. The high dword MUST stay 0:
   // nonzero overflows the count -> flare alpha NaN -> ghost quads render black.
-  bd::gpu::rq::SyncIfThreaded();
+  // The render thread need only have come to the last query's begin.
+  if (g_queries_begun.load(std::memory_order_acquire) !=
+      g_queries_issued.load(std::memory_order_relaxed))
+    bd::gpu::rq::SyncIfThreaded();
   if (pData && size >= 16) {
     auto *q = reinterpret_cast<be_u32 *>(static_cast<u8 *>(pData));
     q[0] = bd::gpu::Occlusion::Count();
@@ -224,8 +237,11 @@ REX_HOOK(D3DQuery_GetData, D3DQuery_GetData_hook);
 // which is where the frame profile ends its render time.
 extern "C" REX_FUNC(D3DDevice_ReleaseThreadOwnership) {
   (void)base;
+  // Before the frame profile's end: the wake is part of the drawing.
+  bd::gpu::rq::EndFrame();
   bd::engine::FrameProfileRenderEnd();
   bd::engine::vis::RenderFrameEnd();
+  bd::engine::draw_prefetch::FrameEnd();
   if (bd::gpu::skin_census::Enabled())
     bd::gpu::skin_census::FrameEnd();
   ctx.r3.u64 = 0;

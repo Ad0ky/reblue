@@ -30,6 +30,7 @@
 
 #include "core/logging.h"
 #include "gpu/constant_buffers.h"
+#include "gpu/device.h"
 #include "platform/switch_tuning.h"
 
 REXCVAR_DEFINE_BOOL(bd_render_thread, true, "Switch",
@@ -99,13 +100,12 @@ struct Ring {
 };
 
 Ring g_ring;
-thread_local bool t_render_thread = false;
 
 // The record being written between Reserve and Commit.
 u64 g_pending_end = 0;
 
 std::atomic<u64> g_sync_us_total{0};
-std::atomic<u64> g_stat_issued{0}, g_stat_syncs{0}, g_stat_sync_us{0},
+std::atomic<u64> g_stat_issued{0}, g_stat_batches{0}, g_stat_syncs{0}, g_stat_sync_us{0},
     g_stat_full{0};
 
 inline u32 AlignUp(u32 v) { return (v + kAlign - 1) & ~(kAlign - 1); }
@@ -157,8 +157,10 @@ void CountSite(const char *site) {
   }
 }
 
+void MarkRenderThread();
+
 void Loop() {
-  t_render_thread = true;
+  MarkRenderThread();
 #if defined(__SWITCH__)
   bd::platform::SpreadCurrentThread(-1);
   bd::platform::SetCurrentThreadPriority(
@@ -298,10 +300,16 @@ struct Batch {
   u32 used = 0;
   u32 records = 0;
   u32 draws = 0; // since the batch was last sent
+  bool renderThread = false; // this is the render thread: it queues nothing
 };
 thread_local Batch t_batch;
-constexpr u32 kBatchSend = 64 * 1024;  // sent on when it grows past this
-constexpr u32 kDrawsPerSend = 64;       // or after this many draws
+void MarkRenderThread() { t_batch.renderThread = true; }
+// Sent on when it grows past this, or after this many draws. Each send wakes
+// the render thread, which is done with the batch before in less time than the
+// next one takes to fill (a system call, 5 % of the Draw Thread's busy samples
+// at 64 KB and 64 draws, 2026-12-31).
+constexpr u32 kBatchSend = 160 * 1024;
+constexpr u32 kDrawsPerSend = 128;
 constexpr u32 kBufferBytes = 256 * 1024;
 
 std::mutex g_pool_mutex;
@@ -344,7 +352,7 @@ struct SubHeader {
   u32 size;
   u32 payload;
   u32 payloadSize;
-  u32 pad;
+  u32 keeps; // runs with the state's lock kept (gpu/state_mutex.h)
 };
 
 // Room for 'need' bytes in the thread's batch: its first buffer, or a larger
@@ -375,43 +383,55 @@ void RunBatch(void *closure, const u8 * /*payload*/, u32 /*size*/) {
   const u8 *payload = ref.buffer->data;
   const u32 size = ref.used;
   u32 at = 0;
+  auto &mutex = state().mutex;
+  bool keeping = false;
   while (at < size) {
     SubHeader h;
     std::memcpy(&h, payload + at, sizeof(h));
+    if (bool(h.keeps) != keeping) {
+      keeping = !keeping;
+      if (keeping)
+        mutex.Begin();
+      else
+        mutex.End();
+    } else if (keeping) {
+      mutex.ReleaseIfWanted();
+    }
     detail::InvokeFn invoke;
     std::memcpy(&invoke, payload + at + kHeaderBytes, sizeof(invoke));
     u8 *closure = const_cast<u8 *>(payload) + at + kRecordPrefix;
     invoke(closure, closure + h.payload, h.payloadSize);
     at += h.size;
   }
+  if (keeping)
+    mutex.End();
   ReturnBuffer(ref.buffer);
   g_outstanding.fetch_sub(size, std::memory_order_seq_cst);
 }
 } // namespace
 
-bool OnRenderThread() { return t_render_thread; }
+bool OnRenderThread() { return t_batch.renderThread; }
 
 namespace detail {
 
 void *Append(u32 closure_size, u32 payload_size, InvokeFn invoke,
-             u32 &payload_offset) {
+             u32 &payload_offset, bool keeps) {
   auto &b = t_batch;
+  if (b.renderThread)
+    return nullptr;
+  if (b.used >= kBatchSend) [[unlikely]]
+    Flush(false);
   payload_offset = AlignUp(closure_size ? closure_size : 1);
   const u32 size = kRecordPrefix + payload_offset + AlignUp(payload_size);
   if (b.used + size > b.capacity)
     GrowBatch(b, b.used + size);
   u8 *rec = b.data + b.used;
-  SubHeader h{size, payload_offset, payload_size, 0};
+  SubHeader h{size, payload_offset, payload_size, keeps};
   std::memcpy(rec, &h, sizeof(h));
   std::memcpy(rec + kHeaderBytes, &invoke, sizeof(invoke));
   b.used += size;
   ++b.records;
   return rec + kRecordPrefix;
-}
-
-void AfterAppend() {
-  if (t_batch.used >= kBatchSend)
-    Flush(false);
 }
 
 void AfterDraw() {
@@ -457,6 +477,7 @@ void Flush(bool kick) {
   std::memcpy(at, &ref, sizeof(ref));
   Commit(kick);
   g_stat_issued.fetch_add(b.records, std::memory_order_relaxed);
+  g_stat_batches.fetch_add(1, std::memory_order_relaxed);
   // The render thread owns that buffer now; the next record takes another.
   b.buffer = nullptr;
   b.data = nullptr;
@@ -518,10 +539,17 @@ void Stop() {
   detail::g_threaded = false;
 }
 
+void EndFrame() {
+  if (!detail::g_threaded || t_batch.renderThread ||
+      detail::g_abandoned.load(std::memory_order_acquire))
+    return;
+  detail::Flush(true);
+}
+
 void Abandon() { detail::g_abandoned.store(true, std::memory_order_release); }
 
 void Sync(const char *site) {
-  if (!detail::g_threaded || t_render_thread ||
+  if (!detail::g_threaded || t_batch.renderThread ||
       detail::g_abandoned.load(std::memory_order_acquire))
     return;
   // This thread's own records first.
@@ -566,8 +594,10 @@ void Sync(const char *site) {
 
 u64 SyncMicrosTotal() { return g_sync_us_total.load(std::memory_order_relaxed); }
 
-void Stats(u64 &issued, u64 &syncs, u64 &sync_us, u64 &full_waits) {
+void Stats(u64 &issued, u64 &batches, u64 &syncs, u64 &sync_us,
+           u64 &full_waits) {
   issued = g_stat_issued.exchange(0, std::memory_order_relaxed);
+  batches = g_stat_batches.exchange(0, std::memory_order_relaxed);
   syncs = g_stat_syncs.exchange(0, std::memory_order_relaxed);
   sync_us = g_stat_sync_us.exchange(0, std::memory_order_relaxed);
   full_waits = g_stat_full.exchange(0, std::memory_order_relaxed);

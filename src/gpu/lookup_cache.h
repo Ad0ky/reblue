@@ -42,6 +42,10 @@ public:
   // (96 KiB) left most of those reads to miss the data cache (the first load
   // of a slot was ~4% of the draw thread).
   bool Find(u32 key, bool *present, V *out) const {
+    // Made by a thread's first lookup, never freed; not thread_local itself: it
+    // would take its room from every thread's stack.
+    if (!front_) [[unlikely]]
+      front_ = new Front[kFront];
     Front &f = front_[FrontIndex(key)];
     const u32 gen = gen_.load(std::memory_order_acquire);
     if (f.owner == this && f.key == key && f.gen == gen && key) {
@@ -100,6 +104,12 @@ public:
     s.seq.store(seq + 2, std::memory_order_release);
   }
 
+  // The map's generation: what was read of a value before it changed is stale
+  // when this differs. Read it before the value.
+  u32 Generation() const { return gen_.load(std::memory_order_acquire); }
+  // With the map's lock held: a value's own contents changed.
+  void Touch() { gen_.fetch_add(1, std::memory_order_acq_rel); }
+
   // With the map's lock held, after removing key from the map.
   void Erase(u32 key) {
     const Slot &s = slots_[Index(key)];
@@ -122,19 +132,23 @@ private:
       ++n;
     return n;
   }
-  struct Front {
+  // One 32-byte entry: a hit reads one cache line.
+  struct alignas(32) Front {
     const void *owner = nullptr;
     u32 key = 0;
     u32 gen = 0;
     u64 bits = 0;
     u32 present = 0;
   };
-  static constexpr u32 kFront = 256;
-  static u32 FrontIndex(u32 key) { return (key * 2654435761u) >> 24; }
+  // 256 until 2026-12-31: the castle street draws from more buffers than that,
+  // and the ones that shared a place fell through to the slots.
+  static constexpr u32 kFront = 1024;
+  static u32 FrontIndex(u32 key) { return (key * 2654435761u) >> 22; }
+  static_assert(sizeof(Front) == 32);
 
   Slot slots_[kSlots];
   std::atomic<u32> gen_{1};
-  static inline thread_local Front front_[kFront];
+  static inline thread_local Front *front_ = nullptr;
 };
 
 } // namespace bd::gpu

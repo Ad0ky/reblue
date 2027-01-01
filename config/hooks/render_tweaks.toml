@@ -89,6 +89,13 @@ name = "bdMotionBlurQuadInsetHook"
 registers = ["r5"]
 after_instruction = false
 
+# The post chain's test of whether depth of field is on (r11 against 1).
+[[midasm_hook]]
+address = 0x8221B25C
+name = "bdDOFEnabledHook"
+registers = ["r11"]
+after_instruction = false
+
 [[midasm_hook]]
 address = 0x82217224
 name = "bdDOFStrengthScaleHook"

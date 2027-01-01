@@ -13,6 +13,10 @@
 
 #include <rex/types.h>
 
+namespace plume {
+struct RenderBuffer;
+}
+
 namespace bd::gpu {
 
 struct GuestBuffer;
@@ -30,6 +34,19 @@ GuestBuffer *AdoptPhysicalBuffer(u32 struct_va,
 // FindPhysicalBufferByStruct, then AdoptPhysicalBuffer. Used by
 // every draw/lock hook that binds a physical VB/IB by its engine-owned VA.
 GuestBuffer *ResolveGuestBufferVa(u32 va, ResourceType rtype);
+
+// What SetStreamSource needs of such a buffer, for the thread that draws: the
+// host buffer, where it starts in it and its size, in one cache line.
+struct alignas(32) VertexBinding {
+  u32 key = 0; // the struct's VA; 0: empty
+  u32 generation = 0;
+  const plume::RenderBuffer *buffer = nullptr;
+  u32 offset = 0;
+  u32 size = 0;
+};
+// Null when the VA is no such buffer, or it has no host buffer (the caller
+// goes the long way).
+const VertexBinding *FindVertexBinding(u32 struct_va);
 
 // Free the plume buffers retired by the registry's stale-reuse refresh. Runs
 // from the per-slot post-fence drain, so no in-flight list references them.

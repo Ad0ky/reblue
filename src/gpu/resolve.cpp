@@ -15,6 +15,7 @@
 #include <cmath>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include <plume_render_interface.h>
@@ -25,6 +26,14 @@
 #include "core/logging.h"
 #include "gpu/backend.h"
 #include "gpu/format.h"
+
+REXCVAR_DEFINE_BOOL(bd_skip_target_copies, true, "Switch",
+                    "deko3d: leave out copies of whole render targets that "
+                    "nothing reads: a surface the game takes again swaps "
+                    "images with the texture that shows it, and a full-screen "
+                    "effect that writes every pixel does not get the picture "
+                    "before it copied in first. The same picture. Read at "
+                    "start.");
 
 namespace bd::gpu {
 
@@ -312,6 +321,100 @@ void Video::ClearTexture(GuestTexture *texture, u32 color_argb) {
   ClearColorTargetLocked(s, texture, ArgbToRenderColor(color_argb));
 }
 
+TargetCopyStats g_target_copies;
+SeedReason g_seed_reason = SeedReason::kOther;
+TargetCopyStats::Draw g_seed_draw;
+
+bool SkipTargetCopies() {
+#if defined(PLUME_DEKO3D)
+  static const bool on = REXCVAR_GET(bd_skip_target_copies) && UsingDeko3D();
+  return on;
+#else
+  return false;
+#endif
+}
+
+bool HandOverSurfaceLocked(VideoState &s, GuestTexture *surface) {
+  if (!SkipTargetCopies() || !surface ||
+      surface->destinationTextures.size() != 1)
+    return false;
+  GuestTexture *dst = *surface->destinationTextures.begin();
+  const auto plain = [](const GuestTexture *t) {
+    return t->renderImage && t->textureHolder &&
+           t->texture == t->textureHolder.get() && t->mipLevels <= 1 &&
+           t->viewDimension == plume::RenderTextureViewDimension::TEXTURE_2D &&
+           !t->companion2D && !t->companionCube && !t->pendingDestroy;
+  };
+  if (!dst || dst == surface || dst->sourceSurface != surface ||
+      !plain(surface) || !plain(dst) || surface->sourceSurface ||
+      !dst->destinationTextures.empty() ||
+      surface->layout == plume::RenderTextureLayout::UNKNOWN ||
+      surface->width != dst->width || surface->height != dst->height ||
+      surface->format != dst->format ||
+      surface->sampleCount != plume::RenderSampleCount::COUNT_1 ||
+      dst->sampleCount != plume::RenderSampleCount::COUNT_1 ||
+      dst->resolveScale != 1.0f)
+    return false;
+  BeginCommandList(s);
+  if (!s.command_list_open)
+    return false;
+
+  s.command_list->setFramebuffer(nullptr);
+  s.draw_framebuffer_bound = false;
+  if (surface->layout != plume::RenderTextureLayout::SHADER_READ) {
+    const plume::RenderTextureBarrier read(
+        surface->texture, plume::RenderTextureLayout::SHADER_READ);
+    s.command_list->barriers(plume::RenderBarrierStage::GRAPHICS, &read, 1);
+    surface->layout = plume::RenderTextureLayout::SHADER_READ;
+  }
+
+  // An image goes with its view, its descriptor slot (frames under way keep
+  // reading the slot they were given) and its layout.
+  std::swap(surface->textureHolder, dst->textureHolder);
+  std::swap(surface->texture, dst->texture);
+  std::swap(surface->textureView, dst->textureView);
+  std::swap(surface->descriptorIndex, dst->descriptorIndex);
+  std::swap(surface->layout, dst->layout);
+
+  // The framebuffers under a texture: for a depth target all are of its own
+  // image; for a colour one, those under a name other than the image's.
+  for (GuestTexture *t : {surface, dst}) {
+    if (IsDepthFormat(t->format)) {
+      t->framebuffers.clear();
+    } else {
+      t->framebuffers.erase(nullptr);
+      t->framebuffers.erase(kDepthFbKey);
+    }
+  }
+  surface->framebufferAttached = dst->framebufferAttached = true;
+
+  DetachSourceSurfaceLocked(s, dst);
+  BindTextureSRVLocked(s, dst);
+  // The picture so far is the texture's now.
+  if (s.fullscreen_chain_head == surface)
+    s.fullscreen_chain_head = dst;
+  if (s.last_drawn_rt == surface)
+    s.last_drawn_rt = dst;
+  ++g_target_copies.handedOver;
+  return true;
+}
+
+namespace {
+
+// The copy a link stands for. A reissued surface that gets its earlier picture
+// back (ReissueSurface) is still a fresh one to the next bind.
+bool FollowLinkLocked(VideoState &s, GuestTexture *source, GuestTexture *dst) {
+  const bool fresh = SkipTargetCopies() && dst->registered &&
+                     dst->layout == plume::RenderTextureLayout::UNKNOWN;
+  if (!CopySurfaceToTextureLocked(s, source, dst, "Materialize"))
+    return false;
+  if (fresh)
+    dst->layout = plume::RenderTextureLayout::UNKNOWN;
+  return true;
+}
+
+} // namespace
+
 bool MaterializeOutboundLocked(VideoState &s, GuestTexture *source,
                                bool aliasable_only) {
   if (!source || source->destinationTextures.empty())
@@ -334,7 +437,8 @@ bool MaterializeOutboundLocked(VideoState &s, GuestTexture *source,
         dst->viewDimension != plume::RenderTextureViewDimension::TEXTURE_CUBE;
     if (aliasable_only && !one_to_one)
       continue;
-    if (CopySurfaceToTextureLocked(s, source, dst, "Materialize")) {
+    if (FollowLinkLocked(s, source, dst)) {
+      ++g_target_copies.out;
       recorded = true;
       DetachSourceSurfaceLocked(s, dst);
     }
@@ -345,7 +449,8 @@ bool MaterializeOutboundLocked(VideoState &s, GuestTexture *source,
 void MaterializeInboundLocked(VideoState &s, GuestTexture *dst) {
   if (!dst || !dst->sourceSurface || dst->sourceSurface == dst)
     return;
-  if (CopySurfaceToTextureLocked(s, dst->sourceSurface, dst, "Materialize")) {
+  if (FollowLinkLocked(s, dst->sourceSurface, dst)) {
+    ++g_target_copies.in;
     DetachSourceSurfaceLocked(s, dst);
   }
 }
@@ -373,6 +478,10 @@ void Video::TrackResolveSource(u32 flags, GuestTexture *dst, u32 level,
   std::lock_guard lock(s.mutex);
   if (!s.ready)
     return;
+  // A reissued surface can still have its earlier picture to get from dst
+  // (ReissueSurface): before dst gets another.
+  if (SkipTargetCopies() && !dst->destinationTextures.empty())
+    MaterializeOutboundLocked(s, dst);
   dst->resolveLevel = level;
   dst->resolveFace = face;
   const int exp_bias = static_cast<i32>(flags) >> kResolveExponentBiasShift;
@@ -382,6 +491,10 @@ void Video::TrackResolveSource(u32 flags, GuestTexture *dst, u32 level,
     DetachSourceSurfaceLocked(s, dst);
     return;
   }
+  // Nothing drew into src since it was reissued: its picture is still where
+  // ReissueSurface left it.
+  if (SkipTargetCopies())
+    MaterializeInboundLocked(s, src);
   if (dst->sourceSurface && dst->sourceSurface != src)
     dst->sourceSurface->destinationTextures.erase(dst);
   dst->sourceSurface = src;

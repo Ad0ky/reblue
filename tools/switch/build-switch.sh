@@ -18,6 +18,12 @@
 #   CLEAN=1            delete the Switch build folder first
 #   IN_PLACE=1         the localized copies in place of the game functions
 #                      (no on/off keys; its own PGO profile)
+#   ONE_FLOAT_MODE=1   all game code with denormals flushed to zero (docs/SWITCH.md,
+#                      "One float mode"; its own PGO profile)
+#   CENSUS=1           counts what ONE_FLOAT_MODE would change, in its own build
+#                      folder (the host stage must have run with it too)
+#   OPT_LIBS=0         LTO and PGO on the game code and re:Blue only, not on
+#                      plume and the SDK
 #   PGO=generate|use   profile-guided optimisation (docs/SWITCH.md): the
 #                      instrumented NRO, or the optimised one from pgo/; each
 #                      in its own build folder
@@ -32,6 +38,9 @@ BUILD_TYPE="${BUILD_TYPE:-Release}"
 LTO="${LTO:-0}"
 IN_PLACE="${IN_PLACE:-0}"
 PGO="${PGO:-}"
+ONE_FLOAT_MODE="${ONE_FLOAT_MODE:-0}"
+CENSUS="${CENSUS:-0}"
+OPT_LIBS="${OPT_LIBS:-1}"
 case "$PGO" in
     "") build="$root/out/switch-build" ;;
     generate) build="$root/out/switch-pgo-gen" ;;
@@ -39,6 +48,12 @@ case "$PGO" in
          ls "$root"/pgo/*.gcda >/dev/null 2>&1 || { printf 'error: PGO=use: no .gcda in pgo/ (merge the streams first)\n' >&2; exit 1; } ;;
     *) printf 'error: PGO must be generate or use\n' >&2; exit 1 ;;
 esac
+if [ "$CENSUS" = 1 ]; then
+    if [ -n "$PGO" ] || [ "$ONE_FLOAT_MODE" = 1 ]; then
+        printf 'error: CENSUS=1 goes without PGO and ONE_FLOAT_MODE\n' >&2; exit 1
+    fi
+    build="$root/out/switch-census"
+fi
 
 log() { printf '\n==== %s ====\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -86,6 +101,9 @@ cmake -S . -B "$build" -G Ninja \
     -DREXGLUE_SWITCH_NVK_SDK="$NVK_SDK" \
     -DREBLUE_SWITCH_LTO="$([ "$LTO" = 1 ] && echo ON || echo OFF)" \
     -DREBLUE_HOT_IN_PLACE="$([ "$IN_PLACE" = 1 ] && echo ON || echo OFF)" \
+    -DREBLUE_ONE_FLOAT_MODE="$([ "$ONE_FLOAT_MODE" = 1 ] && echo ON || echo OFF)" \
+    -DREBLUE_DENORMAL_CENSUS="$([ "$CENSUS" = 1 ] && echo ON || echo OFF)" \
+    -DREBLUE_SWITCH_OPT_LIBS="$([ "$OPT_LIBS" = 1 ] && echo ON || echo OFF)" \
     -DREBLUE_PGO="$PGO" -DREBLUE_PGO_DIR="$root/pgo" \
     -DREBLUE_SWITCH_GPUTEST="$([ "$GPUTEST" = 1 ] && echo ON || echo OFF)" \
     -DREBLUE_SWITCH_DEKO3D="$([ "$DEKO3D" = 1 ] && echo ON || echo OFF)"

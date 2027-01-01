@@ -148,6 +148,9 @@ bd::gpu::GuestTexture *D3DDevice_CreateTexture_hook(u32 width, u32 height,
     texture->textureHolder =
         bd::gpu::CreateHostTexture(device, desc, "guest-texture");
     texture->texture = texture->textureHolder.get();
+    texture->renderImage =
+        !is_volume && !is_cube && levels == 1 &&
+        desc.flags != plume::RenderTextureFlag::NONE;
     // Sampleable view + bindless registration for 2D non-depth textures.
     // Without a descriptorIndex the copy_color path in Present can't sample an
     // RT and falls back to clear-only (black). Bindless set is Texture2D-only.
@@ -461,7 +464,8 @@ constexpr u32 kD3DSurfaceAllocSize = 0x30;
 constexpr u32 kD3DSurfaceAllocAlign = 0x10;
 
 u32 D3DTexture_GetSurfaceLevel_hook(u32 texture_guest, u32 level) {
-  bd::gpu::rq::SyncIfThreaded(); // render thread plan: not queued
+  // Not waiting for the render thread: a new guest struct from a heap with a
+  // lock of its own, which no queued record reads.
   // HostHeap-allocated and tracked, so Release/Destroy free it rather than
   // leak.
   const u32 surface_guest = bd::gpu::HostHeap::Get().AllocGuest(

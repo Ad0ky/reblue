@@ -26,6 +26,7 @@
 
 #include "core/logging.h"
 #include "gpu/constant_buffers.h"
+#include "gpu/hidden_draws.h"
 #include "gpu/host_resource_heap.h"
 #include "gpu/native_texture_mirror.h"
 #include "gpu/pass_timer.h"
@@ -49,6 +50,7 @@ void BeginCommandList(VideoState &s) {
   s.command_list->begin();
   pass_timer::BeginFrame(s.device.get(), s.command_list, cur);
   occlusion_proxy::BeginFrame(cur);
+  hidden_draws::BeginFrame(cur);
   if (!s.null_texture_barriers_submitted) {
     plume::RenderTextureBarrier barriers[kNullTextureDescriptorCount];
     for (u32 i = 0; i < kNullTextureDescriptorCount; ++i) {
@@ -232,6 +234,7 @@ void AdvanceAndWaitReused(VideoState &s) {
     s.command_list_submitted[slot] = false;
     pass_timer::Collect(slot);
     occlusion_proxy::Collect(slot);
+    hidden_draws::Collect(s, slot);
 #if defined(REXGLUE_ENABLE_PROFILING) && defined(REBLUE_D3D12)
     if (auto *ctx = GpuProfilerCtx()) {
       TracyD3D12NewFrame(ctx);

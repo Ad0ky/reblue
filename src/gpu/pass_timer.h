@@ -47,6 +47,10 @@ constexpr u32 kDrawNoDepthTest = 8;  // depth test off (or ALWAYS)
 constexpr u32 kDrawNoDepthWrite = 16;
 constexpr u32 kDrawDepthEqual = 32;  // depth function EQUAL
 constexpr u32 kDrawStencil = 64;     // stencil test on
+// Provably opaque whatever the blending says: the base texture, the material
+// and the vertex colour all give alpha 1; or all but a vertex colour in use.
+constexpr u32 kDrawOpaque = 128;
+constexpr u32 kDrawOpaqueButVertex = 1u << 24;
 // With kDrawBlend: the color blend factors (plume::RenderBlend) in bits 8-15
 // (source) and 16-23 (destination); blending with ONE and ZERO is no blend.
 
@@ -64,6 +68,8 @@ void MarkPresent(plume::RenderCommandList *list, u32 slot);
 void MarkDraw(plume::RenderCommandList *list, u32 slot, const GuestShader *vs,
               const GuestShader *ps, u32 vs_bool, u32 ps_bool, u32 state);
 void EndFrame(plume::RenderCommandList *list, u32 slot);
+// bd_gpu_profile 2: draws are counted one by one.
+bool CountsHiddenDraws();
 // After the slot's fence has signalled.
 void Collect(u32 slot);
 #else
@@ -74,6 +80,7 @@ inline void MarkPresent(plume::RenderCommandList *, u32) {}
 inline void MarkDraw(plume::RenderCommandList *, u32, const GuestShader *,
                      const GuestShader *, u32, u32, u32) {}
 inline void EndFrame(plume::RenderCommandList *, u32) {}
+inline bool CountsHiddenDraws() { return false; }
 inline void Collect(u32) {}
 #endif
 

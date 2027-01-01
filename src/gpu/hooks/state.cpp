@@ -18,6 +18,7 @@
 
 #include "core/logging.h"
 #include "cpu/hot_calls.h"
+#include "engine/draw_prefetch.h"
 #include "engine/visibility.h"
 #include "gpu/output.h"
 #include "gpu/skin_census.h"
@@ -185,21 +186,21 @@ void D3DDevice_SetScissorRect_hook(
   }
   // Scissor always tracks the viewport extent in FlushViewport, so the rect
   // values are unused, and only the dirty mark matters.
-  bd::gpu::rq::Run([] { bd::gpu::state().dirtyStates.scissorRect = true; });
+  bd::gpu::rq::RunKept([] { bd::gpu::state().dirtyStates.scissorRect = true; });
 }
 
 void D3DDevice_SetVertexShader_hook(u32 /*device*/, u32 shader_guest) {
   auto *shader =
       bd::gpu::HostResourceHeap::FromGuest<bd::gpu::GuestShader>(shader_guest);
   bd::gpu::Front().vs = shader;
-  bd::gpu::rq::Run([shader] { bd::gpu::Video::SetVertexShader(shader); });
+  bd::gpu::rq::RunKept([shader] { bd::gpu::Video::SetVertexShader(shader); });
 }
 
 void D3DDevice_SetPixelShader_hook(u32 /*device*/, u32 shader_guest) {
   auto *shader =
       bd::gpu::HostResourceHeap::FromGuest<bd::gpu::GuestShader>(shader_guest);
   bd::gpu::Front().ps = shader;
-  bd::gpu::rq::Run([shader] { bd::gpu::Video::SetPixelShader(shader); });
+  bd::gpu::rq::RunKept([shader] { bd::gpu::Video::SetPixelShader(shader); });
 }
 
 void D3DDevice_SetVertexDeclaration_hook(u32 /*device*/, u32 decl_guest) {
@@ -209,7 +210,7 @@ void D3DDevice_SetVertexDeclaration_hook(u32 /*device*/, u32 decl_guest) {
 
   // The recompiled VS guards its R11G11B10/SNORM decode on this bit, else it
   // asfloat()s the normal bits to garbage.
-  bd::gpu::rq::Run([decl] {
+  bd::gpu::rq::RunKept([decl] {
     auto &s = bd::gpu::state();
     u32 spec =
         s.pipelineState.specConstants & ~bd::gpu::kSpecConstantR11G11B10Normal;
@@ -232,7 +233,7 @@ void D3DDevice_SetTexture_hook(u32 /*device*/, u32 sampler, u32 texture_guest) {
     bd::gpu::Front().texture0Width = tex->width;
     bd::gpu::Front().texture0Height = tex->height;
   }
-  bd::gpu::rq::Run([sampler, tex] { bd::gpu::Video::SetTexture(sampler, tex); });
+  bd::gpu::rq::RunKept([sampler, tex] { bd::gpu::Video::SetTexture(sampler, tex); });
 }
 
 void D3DDevice_SetStreamSource_hook(u32 /*device*/, u32 stream,
@@ -241,6 +242,17 @@ void D3DDevice_SetStreamSource_hook(u32 /*device*/, u32 stream,
     bd::gpu::skin_census::NoteStream(stream, buffer_guest, offset, stride);
   auto *buf =
       bd::gpu::HostResourceHeap::FromGuest<bd::gpu::GuestBuffer>(buffer_guest);
+  if (!buf) {
+    if (const auto *b = bd::gpu::FindVertexBinding(buffer_guest)) {
+      bd::engine::draw_prefetch::NoteBuffer(b);
+      const plume::RenderBufferReference ref(b->buffer, u64(b->offset) + offset);
+      const u32 size = offset < b->size ? b->size - offset : 0;
+      bd::gpu::rq::RunKept([=] {
+        bd::gpu::Video::SetVertexStream(stream, ref, size, stride);
+      });
+      return;
+    }
+  }
   // Physical VBs wrap an engine-owned D3DVertexBuffer struct never
   // HostResourceHeap::Alloc'd, so FromGuest misses. Struct VA map covers VBs
   // registered eagerly (bdSceneGraphRegisterVBHook), and the lazy bootstrap
@@ -250,6 +262,7 @@ void D3DDevice_SetStreamSource_hook(u32 /*device*/, u32 stream,
     buf =
         ResolveGuestBufferVa(buffer_guest, bd::gpu::ResourceType::VertexBuffer);
   }
+  bd::engine::draw_prefetch::NoteBuffer(buf ? &buf->blockBuffer : nullptr);
   plume::RenderBufferReference ref{};
   u32 bound_size = 0, bound_stride = 0;
   if (buf && buf->hasBuffer()) {
@@ -257,7 +270,7 @@ void D3DDevice_SetStreamSource_hook(u32 /*device*/, u32 stream,
     bound_size = offset < buf->dataSize ? buf->dataSize - offset : 0;
     bound_stride = stride;
   }
-  bd::gpu::rq::Run([=] {
+  bd::gpu::rq::RunKept([=] {
     bd::gpu::Video::SetVertexStream(stream, ref, bound_size, bound_stride);
   });
 }
@@ -274,7 +287,8 @@ void D3DDevice_SetIndices_hook(u32 /*device*/, u32 indices_guest) {
     ib =
         ResolveGuestBufferVa(indices_guest, bd::gpu::ResourceType::IndexBuffer);
   }
-  bd::gpu::rq::Run([ib] { bd::gpu::Video::SetIndices(ib); });
+  bd::engine::draw_prefetch::NoteBuffer(ib ? &ib->blockBuffer : nullptr);
+  bd::gpu::rq::RunKept([ib] { bd::gpu::Video::SetIndices(ib); });
 }
 
 // SetSamplerState is deliberately NOT hooked: its recompiled body writes the
@@ -379,9 +393,9 @@ REX_HOOK_RAW(bdSetRenderState) {
   // hook can't. Only alpha test feeds SharedConstants: it is fixed-function ROP
   // on X360, and the recompiled PS clips on kSpecConstantAlphaTest instead.
   if (offset == kRsAlphaTestEnable) {
-    bd::gpu::rq::Run([value] { bd::gpu::Video::SetAlphaTestMode(value != 0); });
+    bd::gpu::rq::RunKept([value] { bd::gpu::Video::SetAlphaTestMode(value != 0); });
   } else if (offset == kRsAlphaRef) {
-    bd::gpu::rq::Run([value] {
+    bd::gpu::rq::RunKept([value] {
       bd::gpu::Video::SetAlphaThreshold(static_cast<float>(value) *
                                         kAlphaRefScale);
     });

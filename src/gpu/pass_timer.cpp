@@ -228,6 +228,10 @@ std::string StateText(u32 state) {
     s += std::string(", blend ") + (src < 14 ? kBlend[src] : "?") + "/" +
          (dst < 14 ? kBlend[dst] : "?");
   }
+  if (state & kDrawOpaque)
+    s += ", OPAQUE";
+  if (state & kDrawOpaqueButVertex)
+    s += ", OPAQUE if its vertex colours are";
   if (state & kDrawStencil)
     s += ", stencil";
   if (state & kDrawNoColor)
@@ -284,7 +288,7 @@ void ReportVisibility(double window_s) {
   });
   shown = 0;
   for (auto &[key, t] : by) {
-    if (shown++ == 16)
+    if (shown++ == 32)
       break;
     BD_INFO("[gpu-hidden-by]   {:6.1f} draws/frame, hidden {:5.1f}% (vertices "
             "{:5.1f}%), 1-16 px {:5.1f}%, {:6.1f} Kvtx {:7.1f} Kpx /frame  ps "
@@ -711,6 +715,11 @@ REXCVAR_DEFINE_INT32(bd_gpu_profile, 1, "Switch",
                      "hidden draws ([gpu-shaders], [gpu-bools], [gpu-hidden]: one frame "
                      "in 8 and one in 32 are timed draw by draw, which costs GPU time). "
                      "Read at start.");
+
+bool CountsHiddenDraws() {
+  static const bool on = REXCVAR_GET(bd_gpu_profile) >= 2;
+  return on;
+}
 
 void BeginFrame(plume::RenderDevice *device, plume::RenderCommandList *list,
                 u32 slot_index) {

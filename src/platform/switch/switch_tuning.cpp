@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -115,6 +116,34 @@ REXCVAR_DEFINE_INT32(bd_deko3d_uam_flags, 431, "Switch",
                      "for one of the game's shaders. Each value has its own "
                      "shader cache file.")
     .range(0, 1023);
+
+REXCVAR_DEFINE_BOOL(bd_deko3d_shader_order, true, "Switch",
+                    "deko3d: each shader's instructions in the order that "
+                    "waits least for textures and constants, and its six "
+                    "barriers handed out by need (uam patch 9). The same "
+                    "instructions, so the same picture. Each setting has its "
+                    "own shader cache file. Read at start.");
+
+REXCVAR_DEFINE_BOOL(bd_deko3d_fewer_registers, true, "Switch",
+                    "deko3d: the heavy shaders (over 48 registers) in an order "
+                    "that keeps fewer values at once, so the GPU runs more "
+                    "pixels side by side while others wait for textures (uam "
+                    "patch 10). The same instructions, so the same picture. "
+                    "Needs bd_deko3d_shader_order. Read at start.");
+
+REXCVAR_DEFINE_BOOL(bd_deko3d_shadow_gather, true, "Switch",
+                    "deko3d: the sun shadow on lit surfaces reads its texels "
+                    "without testing for the shadow map's edge (six tests a "
+                    "pixel): a clamping sampler gives the same texels there. "
+                    "The same picture. Read at start.");
+
+REXCVAR_DEFINE_INT32(bd_deko3d_tiled_cache, 0, "Switch",
+                     "deko3d, a trial: the GPU draws the scene in tiles of "
+                     "this many pixels a side that stay in its cache (Maxwell's "
+                     "tiled caching). 0 off; 64, 128 or 256. The same picture. "
+                     "Faster in some games and slower in others: compare the "
+                     "frame rate, not the pass times. Read at start.")
+    .range(0, 1024);
 
 REXCVAR_DEFINE_BOOL(bd_deko3d_zcull, true, "Switch",
                     "deko3d: hierarchical depth culling (Zcull). The GPU drops "
@@ -242,8 +271,8 @@ void OpenDkshCache(const std::string &path, unsigned uam_flags) {
     size_t added = 0;
     if (bd::gpu::Deko3DBuiltinDksh(uam_flags, built))
       ReadDkshRecords(built.data(), built.size(), &added);
-    BD_INFO("Switch: deko3d shaders compiled by the build: {} (uam flags {}, the build's {})", added, uam_flags,
-            bd::gpu::g_deko3dDkshFlags);
+    BD_INFO("Switch: deko3d shaders compiled by the build: {} (uam flags {}, instruction order {})", added, uam_flags,
+            uam_flags & 65536 ? "on" : "off");
   }
   const size_t from_build = c.entries.size();
   long good_end = 0;
@@ -326,6 +355,9 @@ void ApplySwitchClocks() {
   {
     plume::Deko3DOptions options = plume::Deko3DGetOptions();
     options.uamFlags = static_cast<unsigned>(REXCVAR_GET(bd_deko3d_uam_flags));
+    if (REXCVAR_GET(bd_deko3d_shader_order))
+      options.uamFlags |= 65536 | 131072 |
+                          (REXCVAR_GET(bd_deko3d_fewer_registers) ? 262144 : 0); // uam_api.h
     options.zcull = REXCVAR_GET(bd_deko3d_zcull);
     options.depthCompression = REXCVAR_GET(bd_deko3d_depth_compression);
     options.mergeBarriers = REXCVAR_GET(bd_deko3d_merge_barriers);
@@ -335,6 +367,10 @@ void ApplySwitchClocks() {
     options.boneRowZero =
         REXCVAR_GET(bd_deko3d_bone_row_zero) && REXCVAR_GET(bd_deko3d_delta_constants);
     options.earlyAlpha = REXCVAR_GET(bd_deko3d_early_alpha);
+    options.shadowGather = REXCVAR_GET(bd_deko3d_shadow_gather);
+    // A power of two from 32 on (dkCmdBufSetTileSize), or off.
+    const unsigned tile = static_cast<unsigned>(REXCVAR_GET(bd_deko3d_tiled_cache));
+    options.tiledCache = tile >= 32 ? std::bit_floor(tile) : 0;
     options.diag = static_cast<unsigned>(REXCVAR_GET(bd_deko3d_diag));
     options.diagCycle = REXCVAR_GET(bd_deko3d_diag_cycle);
     if (options.diagCycle)
@@ -348,10 +384,12 @@ void ApplySwitchClocks() {
       options.compilePriority = 0x2C;
     }
     plume::Deko3DSetOptions(options);
-    BD_INFO("Switch: deko3d barriers: merged {}, lean {}; vertex declaration masks folded into the vertex shaders: {}; position-only vertex shaders for depth-only pipelines: {}; bone rows without range checks: {}; early alpha test (foliage): {}{}",
+    BD_INFO("Switch: deko3d barriers: merged {}, lean {}; vertex declaration masks folded into the vertex shaders: {}; position-only vertex shaders for depth-only pipelines: {}; bone rows without range checks: {}; early alpha test (foliage): {}; shadow texels without edge tests: {}; tiled caching: {}; uam flags {}{}",
             options.mergeBarriers ? "on" : "off", options.leanBarriers ? "on" : "off",
             options.foldVsMasks ? "on" : "off", options.depthOnlyVs ? "on" : "off",
             options.boneRowZero ? "on" : "off", options.earlyAlpha ? "on" : "off",
+            options.shadowGather ? "on" : "off",
+            options.tiledCache ? std::to_string(options.tiledCache) + " px" : std::string("off"), options.uamFlags,
             options.diag ? " | GPU COST EXPERIMENT " + std::to_string(options.diag) +
                                " (bd_deko3d_diag) every other 10 s window: the picture is wrong in those"
                          : std::string());

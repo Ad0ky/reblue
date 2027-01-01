@@ -60,7 +60,6 @@ sub_82277100
 sub_82422758
 bdAnimKeyframeSample abi  # direct calls by the calling convention (localize.py ABI_ARGS)
 sub_82422FC0
-sub_8217AE90
 bdSceneNodeUpdateCollision
 sub_822753E0
 sub_82491418
@@ -75,7 +74,6 @@ sub_8227CB10
 sub_8227A568
 sub_824911F8
 sub_8272EC00 hooked
-bdSoundFindCueByName
 sub_8213BEE8
 sub_8227C640
 bdMatrixMultiply3

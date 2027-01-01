@@ -23,6 +23,9 @@
  */
 
 #include "codegen/nv50_ir_target_gm107.h"
+#include "codegen/nv50_ir_order.h"
+
+extern "C" unsigned nv50_ir_get_banjo_flags();
 
 //#define GM107_DEBUG_SCHED_DATA
 
@@ -4367,6 +4370,27 @@ SchedDataCalculatorGM107::insertBarriers(BasicBlock *bb)
    BitSet bars(6, 1);
    int bar_id;
 
+   if (nv50_ir_get_banjo_flags() & 131072) {
+      // re:Blue (2026-12-31): the plan of nv50_ir_order.cpp in place of the first free barrier.
+      std::vector<Instruction *> insns;
+      for (insn = bb->getEntry(); insn; insn = insn->next)
+         insns.push_back(insn);
+      BarrierPlan plan;
+      planBarriers(targ, insns, plan);
+      g_planClocks += plan.clocks;
+      for (size_t k = 0; k < insns.size(); ++k) {
+         const BarrierPlan::Entry &e = plan.entries[k];
+         for (int b = 0; b < 6; ++b)
+            if (e.wait >> b & 1)
+               emitWtDepBar(insns[k], b);
+         if (e.wr >= 0)
+            emitWrDepBar(insns[k], e.wr);
+         if (e.rd >= 0)
+            emitRdDepBar(insns[k], e.rd);
+      }
+      return true;
+   }
+
    for (insn = bb->getEntry(); insn != NULL; insn = next) {
       Instruction *usei = NULL, *defi = NULL;
       bool need_wr_bar, need_rd_bar;
@@ -4595,6 +4619,9 @@ SchedDataCalculatorGM107::visit(BasicBlock *bb)
    next = (i >= func->bbCount - 1) ? NULL : func->bbArray[i + 1]->getEntry();
    setDelay(insn, bbDelay, next);
    cycle += getStall(insn);
+#ifdef REBLUE_ORDER_CHECK
+   orderCheckBlock(targ, bb);
+#endif
 
    score->rebase(cycle); // common base for initializing out blocks' scores
    return true;

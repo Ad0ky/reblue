@@ -87,6 +87,7 @@ GuestTexture *CreateSurface(u32 width, u32 height, u32 guest_format,
   if (device) {
     surface->textureHolder = CreateHostTexture(device, desc, "rt-surface");
     surface->texture = surface->textureHolder.get();
+    surface->renderImage = surface->texture != nullptr;
     if (surface->texture && !is_depth) {
       plume::RenderTextureViewDesc view_desc;
       view_desc.format = plume_format;

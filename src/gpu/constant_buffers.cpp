@@ -116,6 +116,10 @@ struct UploadState {
   alignas(16) u8 deltaRaw[2][kConstantBlockBytes];
   alignas(16) u8 deltaMirror[2][kConstantBlockBytes];
   u64 deltaPending[2][4] = {}; // mirror registers changed, not pushed yet
+  // Vertex registers of deltaShadow changed since the last draw of each side
+  // part (HeldConstants); all of them to begin with.
+  u64 deltaSide[2][4] = {{~0ull, ~0ull, ~0ull, ~0ull},
+                         {~0ull, ~0ull, ~0ull, ~0ull}};
   u32 deltaValid[2] = {0, 0};
   bool deltaPinned = false;  // c50 of the pixel bank holds the blur's 0.5
   // The shared block in place as well (third bank, after the two 4 KiB ones).
@@ -861,7 +865,9 @@ bool CaptureDeltaConstants(ConstantBank bank, u32 device_guest, u32 bytes,
   c.known[bank] = std::max(known, regs);
   out.regs = u16(regs);
   out.count = u16(count);
-  g_delta_regs.fetch_add(looked, std::memory_order_relaxed);
+  // Only this thread writes it: no locked update for a statistic.
+  g_delta_regs.store(g_delta_regs.load(std::memory_order_relaxed) + looked,
+                     std::memory_order_relaxed);
   return true;
 #else
   (void)bank;
@@ -927,6 +933,39 @@ void ConstantsWritten(ConstantBank bank, u32 device_guest, u32 start,
   MarkConstantRegisters(bank, start, count);
   (void)device_guest;
 #endif
+}
+
+float MirroredConstant(ConstantBank bank, u32 reg, u32 component) {
+#if defined(PLUME_DEKO3D)
+  if (!rq::Threaded() || bank > kPixelBank || reg >= kConstantRegisterCount ||
+      component > 3)
+    return 0.0f;
+  u32 word;
+  std::memcpy(&word, upload_state().deltaMirror[bank] + reg * 16 + component * 4,
+              4);
+  word = __builtin_bswap32(word);
+  float value;
+  std::memcpy(&value, &word, 4);
+  return value;
+#else
+  (void)bank, (void)reg, (void)component;
+  return 0.0f;
+#endif
+}
+
+HeldConstants ConstantsHeld() {
+  HeldConstants h;
+#if defined(PLUME_DEKO3D)
+  auto &s = upload_state();
+  h.vertex = s.deltaShadow[kVertexBank];
+  h.pixel = s.deltaShadow[kPixelBank];
+  h.vertexBytes = s.deltaValid[kVertexBank];
+  h.pixelBytes = s.deltaValid[kPixelBank];
+  h.shared = s.deltaSharedValid ? &s.deltaShared : nullptr;
+  h.changedForWalls = s.deltaSide[0];
+  h.changedForTests = s.deltaSide[1];
+#endif
+  return h;
 }
 
 void AbsorbDeltaConstants(ConstantBank bank, const DeltaCaptureView &cap) {
@@ -1037,6 +1076,9 @@ bool ApplyDeltaConstants(plume::RenderCommandList *list, ConstantBank bank,
         continue;
       std::memcpy(shadow + r * 16, v, 16);
 #endif
+      if (bank == kVertexBank)
+        for (auto &side : s.deltaSide)
+          side[w] |= 1ull << (r % 64);
       if (runEnd && r <= runEnd + 2) {
         runEnd = r + 1;
       } else {
@@ -1074,6 +1116,9 @@ bool PushDeltaConstants(plume::RenderCommandList *list, ConstantBank bank,
 #if defined(PLUME_DEKO3D)
   BD_CPU_ZONE("PushDeltaConstants");
   auto &s = upload_state();
+  if (bank == kVertexBank)
+    for (auto &side : s.deltaSide)
+      std::fill(std::begin(side), std::end(side), ~0ull); // not followed here
   if (!list || !device_guest || bank > kPixelBank || !EnsureDeltaBuffer(s))
     return false;
   const u32 regs = (std::min(bytes, kConstantBlockBytes) + 15u) / 16u;

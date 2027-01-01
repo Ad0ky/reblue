@@ -56,9 +56,19 @@ PRELUDE = r'''
 #define REX_MM_LOAD_U32(a) REX_LOAD_U32(a)
 #define REX_MM_LOAD_U64(a) REX_LOAD_U64(a)
 #define REBLUE_LOOP_BARRIER() __asm__ __volatile__("" ::: "memory")
+#define REBLUE_PREFETCH_BONES(list, count, palette) ((void)0)
+#define REBLUE_PREFETCH_NODES(node, mesh, matrices) ((void)0)
+@COPY_BONES@#if REX_FPCR_ONE_MODE
+#define REBLUE_FP_FENCE() ((void)0)
+#else
 #define REBLUE_FP_FENCE() __asm__ __volatile__("" ::: "memory")
+#endif
 #include "platform/switch/hot_flush_skip.h"
+#if REX_FPCR_ONE_MODE
+static constexpr bool g_flush_skip = false;
+#else
 static bool g_flush_skip = true;
+#endif
 
 // ---- call records
 struct Rec { unsigned id; unsigned long long hash; };
@@ -248,7 +258,7 @@ static void Seed(PPCContext &c, unsigned char *m, unsigned seed) {
   PPCRegister *r[] = {&c.r0,&c.r2,&c.r3,&c.r4,&c.r5,&c.r6,&c.r7,&c.r8,&c.r9,&c.r10,&c.r11,&c.r12,&c.r13};
   for (auto *x : r) { s = Mix(s); x->u64 = (s & 1) ? (0x40000000u + (u32)(s % 0x3F000u & ~15u)) : (s >> 8) % 48; }
   c.r1.u64 = 0x70000000u;
-  c.fpscr.csr = c.fpscr.getcsr();  // the host's masks, as the runtime seeds them
+  c.fpscr.csr = c.fpscr.getcsr() | c.fpscr.ForcedMask;  // the host's masks, as the runtime seeds them
   PPCRegister *f[] = {&c.f0,&c.f1,&c.f2,&c.f3,&c.f4,&c.f5,&c.f6,&c.f7,&c.f8,&c.f9,&c.f10,&c.f11,&c.f12,&c.f13};
   for (auto *x : f) { s = Mix(s); x->f64 = double(s % 2000) / 9.0 - 100.0; }
   for (PPCVRegister *x : {VLIST128}) for (int k = 0; k < 4; ++k) { s = Mix(s); x->f32[k] = float(s % 2000) / 9.0f - 100.0f; }
@@ -359,6 +369,8 @@ def main():
     # AArch64 from an x86 machine: --cxx aarch64-linux-gnu-g++ --static --exec qemu-aarch64-static
     ap.add_argument('--static', action='store_true')
     ap.add_argument('--exec', default='')
+    ap.add_argument('--define', action='append', default=[], type=lambda d: '-D' + d,
+                    help='e.g. REX_FPCR_ONE_MODE=1, the one-float-mode build')
     ap.add_argument('--keep', help='write the test source here')
     a = ap.parse_args()
     root = os.path.abspath(a.root)
@@ -412,7 +424,12 @@ def main():
         rv = '' if ret == 'void' else f' return ({ret})(Mix({k}) & 1);'
         hooks.append(f'{ret} {name}({sig}) {{ {body}{rv} }}')
     v128 = ', '.join(f'&c.v{i}' for i in range(128))
-    prelude = (PRELUDE.replace('{VLIST128C}', '{' + v128 + '}')
+    # The game's file is the test's: what an insert does is what is compared.
+    with open(os.path.join(root, 'src', 'platform', 'switch', 'hot_natives.cpp')) as f:
+        natives = f.read()
+    first = natives.index('static inline void reblue_copy_bones(')
+    last = 'reblue_copy_bones(base, (list), (dst), (left), (palette_at))\n'
+    prelude = (PRELUDE.replace('@COPY_BONES@', natives[first:natives.index(last) + len(last)]).replace('{VLIST128C}', '{' + v128 + '}')
                .replace('{VLIST128A}', '{' + ', '.join(f'&a.v{i}' for i in range(128)) + '}')
                .replace('{VLIST128B}', '{' + ', '.join(f'&b.v{i}' for i in range(128)) + '}')
                .replace('{VLIST20}', '{' + ', '.join(f'&c.v{i}' for i in range(20)) + '}'))
@@ -430,7 +447,7 @@ def main():
         cpp = a.keep or os.path.join(tmp, 'check.cpp')
         open(cpp, 'w').write(src)
         exe = os.path.join(tmp, 'check')
-        cmd = [a.cxx, '-std=c++23', '-O2', '-fno-strict-aliasing', '-w',
+        cmd = [a.cxx, '-std=c++23', '-O2', '-fno-strict-aliasing', '-ffp-contract=off', '-w'] + a.define + [
                '-I', os.path.join(sdk, 'include'), '-I', os.path.join(sdk, 'thirdparty', 'simde'), '-I', os.path.join(root, 'src'),
                cpp, '-o', exe] + (['-static'] if a.static else [])
         r = subprocess.run(cmd, capture_output=True, text=True)

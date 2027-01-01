@@ -43,7 +43,7 @@ set(REBLUE_SWITCH_DATA_ROOT "/switch/reblue" CACHE STRING
 add_compile_definitions(REBLUE_SWITCH_DATA_ROOT="${REBLUE_SWITCH_DATA_ROOT}")
 
 # Code generation (the same experiments as nfsmw-nx; see its docs/toolchain.md).
-# LTO on the recompiled game code and re:Blue's own (not the SDK libraries),
+# LTO on the recompiled game code, re:Blue's own, plume and the SDK libraries,
 # applied in the top-level CMakeLists.txt once those targets exist. Together
 # with the direct calls (tools/switch/direct_calls.py, host stage) the compiler
 # can inline small game functions across files. The whole-program step reads
@@ -54,6 +54,24 @@ option(REBLUE_HOT_IN_PLACE "Localized copies in place of the game functions (no 
 if(REBLUE_HOT_IN_PLACE)
     add_compile_definitions(REBLUE_HOT_IN_PLACE=1)
 endif()
+# All game code with denormals flushed to zero (docs/SWITCH.md, "One float mode"): the FPCR switches between vector and
+# scalar code go. Not exact for scalar singles that are denormal. Needs its own PGO profile. Set here, before the SDK is
+# added: rex/ppc/context.h must read the same value in every library.
+option(REBLUE_ONE_FLOAT_MODE "Run all game code in the flush-to-zero mode, without FPCR switches" OFF)
+if(REBLUE_ONE_FLOAT_MODE)
+    add_compile_definitions(REX_FPCR_ONE_MODE=1)
+endif()
+# A build that counts the values the option above would change (tools/switch/denormal_census.py, host stage).
+option(REBLUE_DENORMAL_CENSUS "Count the denormal scalar singles of the game code (the host stage must have run with CENSUS=1)" OFF)
+if(REBLUE_DENORMAL_CENSUS)
+    if(REBLUE_ONE_FLOAT_MODE)
+        message(FATAL_ERROR "REBLUE_DENORMAL_CENSUS counts what REBLUE_ONE_FLOAT_MODE flushes: build it with two modes")
+    endif()
+    add_compile_definitions(REBLUE_DENORMAL_CENSUS=1)
+endif()
+# REBLUE_SWITCH_LTO and REBLUE_PGO also reach plume and the SDK's libraries (top-level CMakeLists.txt). OFF: the game
+# code and re:Blue's own only, as until 2026-12-30.
+option(REBLUE_SWITCH_OPT_LIBS "LTO and PGO also on plume and the SDK" ON)
 option(REBLUE_SWITCH_LTO "Link-time optimisation (needs a lot of RAM on the build machine)" OFF)
 set(REBLUE_SWITCH_LTO_JOBS "2" CACHE STRING "Parallel LTRANS jobs for the LTO link")
 

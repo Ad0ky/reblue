@@ -45,13 +45,16 @@ void setBanjoFlags(unsigned flags) {
     nv50_ir_set_banjo_flags(flags);
 }
 
+void interrupt(bool on) { DekoCompiler::s_interrupt.store(on, std::memory_order_relaxed); }
+
 Result compile(Stage stage, const char* glsl) {
     Result r;
     uam_set_log_callback(append_log, &r.log);
     {
         // banjo-nx (2026-10-18): CompileBest, the same choice as the PC tool's (the DKSH cache)
         std::unique_ptr<DekoCompiler> c = glsl ? DekoCompiler::CompileBest(to_pipeline_stage(stage), glsl, 3) : nullptr;
-        r.ok = c != nullptr;
+        r.interrupted = DekoCompiler::s_gaveUp;
+        r.ok = c != nullptr && !r.interrupted;
         if (r.ok) c->WriteDksh(r.dksh);
     }
     uam_set_log_callback(nullptr, nullptr);

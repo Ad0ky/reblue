@@ -25,6 +25,7 @@
 #include <rex/cvar.h>
 
 #include "cpu/hot_calls.h"
+#include "engine/draw_prefetch.h"
 
 // The in-place build (see REBLUE_HOT_HOOK below).
 #ifndef REBLUE_HOT_IN_PLACE
@@ -61,19 +62,27 @@ namespace {
 
 // See platform/switch/hot_flush_skip.h. Set before the first copy runs (every copy is reached
 // through NativesOn or NativeOn, which calls it).
+// With one float mode for all game code (REX_FPCR_ONE_MODE) there is no switch
+// to skip: the checked forms compile away.
+#if REX_FPCR_ONE_MODE
+constexpr bool g_flush_skip = false;
+#else
 bool g_flush_skip = false;
+#endif
 
 bool NativesOn() {
   static const bool on = [] {
     const bool v = REXCVAR_GET(bd_cpu_natives);
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !REX_FPCR_ONE_MODE
     g_flush_skip = REXCVAR_GET(bd_cpu_flush_skip);
 #endif
     std::fprintf(stderr, "[hot] localized copies: %s (bd_cpu_natives), guest "
-                 "memory %s, flush-mode skip %s (bd_cpu_flush_skip)\n",
+                 "memory %s, flush-mode skip %s (bd_cpu_flush_skip), float "
+                 "mode %s\n",
                  REBLUE_HOT_IN_PLACE ? "in place (the build's form; bd_cpu_natives and bd_cpu_natives_off do "
                                        "not apply)" : (v ? "on" : "off"),
-                 REBLUE_HOT_VOLATILE ? "volatile" : "plain", g_flush_skip ? "on" : "off");
+                 REBLUE_HOT_VOLATILE ? "volatile" : "plain", g_flush_skip ? "on" : "off",
+                 REX_FPCR_ONE_MODE ? "one (denormals always flushed)" : "two");
     return v;
   }();
   return on;
@@ -219,7 +228,41 @@ static inline void reblue_stvrx(u8 *base, u32 ea, const u8 *v) {
   std::memcpy(base + (ea - n), be + 16 - n, n);
 }
 #define REBLUE_LOOP_BARRIER() __asm__ __volatile__("" ::: "memory")
+// localize.py, INSERTS.
+#define REBLUE_PREFETCH_NODES(node, mesh, matrices)                            \
+  bd::engine::draw_prefetch::Walk(base, (node), (mesh), (matrices))
+#define REBLUE_PREFETCH_BONES(list, count, palette)                            \
+  bd::engine::draw_prefetch::Bones(base, (list), (count), (palette))
+// localize.py, INSERTS: all but the last of 'left' bone matrices, from the
+// palette whose address is at 'palette_at' and the numbers at 'list', to
+// 'dst' - 32 on, as the loop at 0x82280E1C copies them; 'list', 'dst' and
+// 'left' move on as it moves them.
+static inline void reblue_copy_bones(uint8_t *base, PPCRegister &list, PPCRegister &dst,
+                                     PPCRegister &left, uint32_t palette_at) {
+  const int32_t n = left.s32 - 1;
+  if (n <= 0)
+    return;
+  const auto word = [&](uint32_t va) {
+    uint32_t v;
+    std::memcpy(&v, base + va, 4);
+    return __builtin_bswap32(v);
+  };
+  const uint32_t palette = word(palette_at);
+  for (int32_t i = 0; i < n; ++i) {
+    const uint32_t src = palette + (word(list.u32 + 4u * uint32_t(i)) << 6);
+    std::memcpy(base + uint32_t(dst.u32 - 32u + 64u * uint32_t(i)), base + src, 64);
+  }
+  list.s64 += 4 * int64_t(n);
+  dst.s64 += 64 * int64_t(n);
+  left.s64 -= n;
+}
+#define REBLUE_COPY_BONES(list, dst, left, palette_at)                         \
+  reblue_copy_bones(base, (list), (dst), (left), (palette_at))
+#if REX_FPCR_ONE_MODE
+#define REBLUE_FP_FENCE() ((void)0)
+#else
 #define REBLUE_FP_FENCE() __asm__ __volatile__("" ::: "memory")
+#endif
 
 // Flush-mode skip (bd_cpu_flush_skip): the checked vector float operations
 // localize.py writes into short vector sequences.

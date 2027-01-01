@@ -30,11 +30,16 @@
 #include "core/profiling.h"
 #include "gpu/constant_buffers.h"
 #include "gpu/d3d.h"
+#include "gpu/depth_first.h"
+#include "gpu/hidden_draws.h"
 #include "gpu/device.h"
 #include "gpu/format.h"
 #include "gpu/skin_census.h"
 #include "gpu/host_resource_heap.h"
 #include "gpu/output.h"
+#include "gpu/frame.h"
+#include "gpu/quad_cover.h"
+#include "gpu/shaders/shader_constants.h"
 #include "gpu/render_queue.h"
 #include "gpu/shaders/shader_cache.h"
 
@@ -54,6 +59,9 @@ struct DrawArgs {
   i32 baseVertexIndex = 0;
   u32 startIndex = 0;
   u32 startVertex = 0;
+  // The draw's own vertices as the GPU gets them, when it brought them.
+  const u8 *upVertices = nullptr;
+  u32 upStride = 0;
 };
 
 plume::RenderPrimitiveTopology MapPrimitiveType(u32 prim) {
@@ -96,6 +104,153 @@ struct DrawCapture {
 #endif
 };
 
+// The post effects' vertex shader (bd_pe_vs): position = (x, y, 0, 1) as given.
+constexpr u64 kPostVertexShader = 0xC1FCC6E345983D09ull;
+
+// Their pixel shaders (bd_pe_ps_*): all write the colour of every pixel; the
+// only thing that drops one is the alpha test.
+bool IsPostPixelShader(u64 hash) {
+  switch (hash) {
+  case 0xFFDBD782126EB6E8ull: // brightpass
+  case 0xD8F0F8BA9A0F14A6ull: // colcoord
+  case 0xF9ADCBCF92CA2258ull: // discolor
+  case 0xF6FF1BED057E0FC4ull: // dof
+  case 0x66FC81994AC2E6F0ull: // dof_glare
+  case 0x51DE4E8BB53154BEull: // dof_quoter
+  case 0x500521BAC3F60D5Full: // fisheye
+  case 0xE91190BD6F0C677Dull: // heatshimmer
+  case 0x540B8B07B2908FABull: // lenzflare
+  case 0x57119886DF6D73C0ull: // ms_ave
+  case 0xD386EA2FABF16CE9ull: // ms_bright
+  case 0x620B403BCBBF1B98ull: // ms_tex
+  case 0x1E2676BD7DBBE4F7ull: // ms_weight
+  case 0xA78FF7850A4C372Eull: // noise
+  case 0x5B476664F31C6F18ull: // ntsc
+  case 0x5C45045200D30CF0ull: // packed
+  case 0x77344D98A7F5B956ull: // quoter
+  case 0x92B9BD677B2A3B82ull: // reverse
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Whether the draw about to be recorded writes every pixel of its colour
+// target whatever was there: then the target needs no picture to start from.
+// Only asked for a target that would get one.
+bool OverwritesTarget(bd::gpu::VideoState &s, const bd::gpu::GuestDrawState &g,
+                      u32 primitive_type, const DrawArgs &args) {
+  using bd::gpu::SeedReason;
+  bd::gpu::g_seed_reason = SeedReason::kOther;
+  if (!bd::gpu::SkipTargetCopies())
+    return false;
+  bd::gpu::GuestTexture *rt = nullptr, *ds = nullptr;
+  bd::gpu::ResolveEffectiveTargets(s, rt, ds);
+  if (!rt || (rt->layout != plume::RenderTextureLayout::UNKNOWN &&
+              rt->destinationTextures.empty() &&
+              (!rt->sourceSurface || rt->sourceSurface == rt)))
+    return false;
+
+  const auto hash = [](const bd::gpu::GuestShader *shader) {
+    return shader && shader->shaderCacheEntry ? shader->shaderCacheEntry->hash
+                                              : 0;
+  };
+  bd::gpu::g_seed_draw = {hash(s.vertex_shader),
+                          hash(s.pixel_shader),
+                          primitive_type,
+                          args.vertexOrIndexCount,
+                          u32(g.colorControl),
+                          u32(g.blendControl),
+                          args.upVertices != nullptr,
+                          ds != nullptr};
+  bd::gpu::g_seed_reason = SeedReason::kNotQuad;
+  if (args.indexed || args.startVertex != 0)
+    return false;
+  // The vertices: the draw's own, or those of the buffer the post effects keep
+  // their one quad in (written once, when it is made).
+  const u8 *vertices = args.upVertices;
+  u32 stride = args.upStride;
+  if (!vertices) {
+    const auto &view = s.vertex_views[0];
+    stride = s.input_slots[0].stride;
+    if (static_cast<xe::PrimitiveType>(primitive_type) !=
+            xe::PrimitiveType::kQuadList ||
+        args.vertexOrIndexCount != 4 || !view.buffer.ref || stride < 8 ||
+        view.size < u64(stride) * 4 ||
+        hash(s.vertex_shader) != kPostVertexShader)
+      return false;
+    const auto *mapped = static_cast<const u8 *>(
+        const_cast<plume::RenderBuffer *>(view.buffer.ref)->map());
+    if (!mapped)
+      return false;
+    vertices = mapped + view.buffer.offset;
+  }
+  bd::gpu::CoverPrimitive primitive;
+  switch (static_cast<xe::PrimitiveType>(primitive_type)) {
+  case xe::PrimitiveType::kTriangleFan:
+    primitive = bd::gpu::CoverPrimitive::kFan;
+    break;
+  case xe::PrimitiveType::kTriangleStrip:
+    primitive = bd::gpu::CoverPrimitive::kStrip;
+    break;
+  case xe::PrimitiveType::kQuadList:
+    primitive = bd::gpu::CoverPrimitive::kQuad;
+    break;
+  default:
+    return false;
+  }
+
+  bd::gpu::g_seed_reason = SeedReason::kShader;
+  if (hash(s.vertex_shader) != kPostVertexShader ||
+      !IsPostPixelShader(hash(s.pixel_shader)) || s.occlusion_counting)
+    return false;
+  // Positions: two floats at the start of each vertex.
+  const auto *decl = s.vertex_declaration;
+  bool plain = false;
+  if (decl && decl->swappedPositions == 0)
+    for (u32 i = 0; i < decl->vertexElementCount; ++i) {
+      const auto &e = decl->vertexElements[i];
+      if (u32(e.type) == u32(bd::gpu::D3DDeclType::kUnused))
+        break; // the end marker, whose usage reads as a position
+      if (e.usage == u8(bd::gpu::D3DDeclUsage::kPosition) && e.usageIndex == 0)
+        plain = u32(e.stream) == 0 && u32(e.offset) == 0 &&
+                u32(e.type) == u32(bd::gpu::D3DDeclType::kFloat2);
+    }
+  if (!plain)
+    return false;
+
+  bd::gpu::g_seed_reason = SeedReason::kState;
+  // Blending off, or ONE and ZERO added, for colour and alpha.
+  const bool replaces = (g.colorControl & 0x80000000u) == 0 ||
+                        (g.blendControl & 0x1FFF1FFFu) == 0x00010001u;
+  const bool depth_passes =
+      !ds || g.zEnable == 0u ||
+      bd::gpu::ConvertCompareFunc(g.zFunc) ==
+          plume::RenderComparisonFunction::ALWAYS;
+  if (!g.device || !g.cache || !replaces || !depth_passes ||
+      (g.colorWriteEnable & 0xFu) != 0xFu || (ds && g.stencilEnable != 0u) ||
+      (s.pipelineState.specConstants & bd::gpu::kSpecConstantAlphaTest) != 0 ||
+      bd::gpu::ConvertFillMode(g.fillMode) != plume::RenderFillMode::SOLID)
+    return false;
+  int facing = 0;
+  switch (bd::gpu::ConvertCullMode(g.cullMode)) {
+  case plume::RenderCullMode::NONE:
+    break;
+  case plume::RenderCullMode::BACK: // clockwise is the front
+    facing = 1;
+    break;
+  default:
+    facing = -1;
+    break;
+  }
+
+  bd::gpu::g_seed_reason = SeedReason::kGeometry;
+  return bd::gpu::CoversTarget(
+      primitive, vertices, args.vertexOrIndexCount, stride, facing,
+      {s.viewport.x, s.viewport.y, s.viewport.width, s.viewport.height},
+      rt->width, rt->height);
+}
+
 void DispatchDraw(u32 device_guest, u32 primitive_type, const char *name,
                   const DrawArgs &game_args = {},
                   const DrawCapture *pre = nullptr) {
@@ -125,7 +280,7 @@ void DispatchDraw(u32 device_guest, u32 primitive_type, const char *name,
   if (!pre)
     bd::gpu::CaptureGuestDrawState(device_guest, guest_state);
   auto &s = bd::gpu::state();
-  std::unique_lock<std::mutex> lock(s.mutex);
+  bd::gpu::BatchLock lock(s.mutex);
   bd::gpu::Video::OpenCommandListLocked();
 
   // PSO key includes topology, so set it before any flush.
@@ -133,7 +288,9 @@ void DispatchDraw(u32 device_guest, u32 primitive_type, const char *name,
       s.dirtyStates.pipelineState, s.pipelineState.primitiveTopology,
       MapPrimitiveType(primitive_type));
 
-  if (!bd::gpu::Video::BindDrawFramebufferLocked()) {
+  const bool overwrites = OverwritesTarget(
+      s, pre ? pre->guest : guest_state, primitive_type, args);
+  if (!bd::gpu::Video::BindDrawFramebufferLocked(false, overwrites)) {
     return;
   }
 #if REBLUE_UBO_CONSTANTS
@@ -146,6 +303,9 @@ void DispatchDraw(u32 device_guest, u32 primitive_type, const char *name,
       device_guest, pre ? &pre->guest : &guest_state);
 #endif
   if (!flushed) {
+    // The target was promised a whole picture: not what was in its memory.
+    if (overwrites && s.command_list && s.draw_framebuffer_bound)
+      s.command_list->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
     return; // FlushRenderState logs its own reason
   }
 
@@ -162,6 +322,8 @@ void DispatchDraw(u32 device_guest, u32 primitive_type, const char *name,
       args.vertexOrIndexCount > s_draw_cap)
     args.vertexOrIndexCount = s_draw_cap;
 
+  if (s.occlusion_counting)
+    bd::gpu::depth_first::End(s); // the sun test counts the pixels it keeps
   if (primitive_type == 13) {
     u32 quads = args.vertexOrIndexCount / 4;
     const u32 max_quads = bd::gpu::Video::QuadlistMaxQuads();
@@ -191,6 +353,11 @@ void DispatchDraw(u32 device_guest, u32 primitive_type, const char *name,
                 args.baseVertexIndex);
       }
     }
+    bd::gpu::depth_first::BeforeIndexedDraw(
+        s, pre ? pre->guest : guest_state, args.vertexOrIndexCount,
+        args.startIndex, args.baseVertexIndex);
+    bd::gpu::hidden_draws::BeforeIndexedDraw(
+        s, args.vertexOrIndexCount, args.startIndex, args.baseVertexIndex);
     cmd_list->drawIndexedInstanced(args.vertexOrIndexCount, 1, args.startIndex,
                                    args.baseVertexIndex, 0);
   } else {
@@ -287,12 +454,6 @@ void IssueDraw(u32 device_guest, u32 primitive_type, const char *name,
   }
 
 #if REBLUE_UBO_CONSTANTS
-  QueuedDraw q{};
-  q.device_guest = device_guest;
-  q.primitive_type = primitive_type;
-  q.name = name;
-  q.args = args;
-  bd::gpu::CaptureGuestDrawState(device_guest, q.guest);
   const auto &front = bd::gpu::Front();
   static thread_local bd::gpu::DeltaCapture vs_cap, ps_cap;
   bd::gpu::CaptureDeltaConstants(bd::gpu::kVertexBank, device_guest,
@@ -301,37 +462,48 @@ void IssueDraw(u32 device_guest, u32 primitive_type, const char *name,
   bd::gpu::CaptureDeltaConstants(bd::gpu::kPixelBank, device_guest,
                                  bd::gpu::FloatConstantBytes(front.ps),
                                  front.ps, ps_cap);
-  q.vsRegs = vs_cap.regs;
-  q.vsCount = vs_cap.count;
-  q.psRegs = ps_cap.regs;
-  q.psCount = ps_cap.count;
+  const u32 vs_count = vs_cap.count, ps_count = ps_cap.count;
   const u8 *up_src = nullptr;
+  u32 up_bytes = 0;
   if (up && up->va && up->count && up->stride) {
     up_src = bd::mem::at<const u8>(up->va);
-    if (up_src) {
-      q.up = *up;
-      q.upBytes = up->count * up->stride;
-    }
+    if (up_src)
+      up_bytes = up->count * up->stride;
   }
 
   const u32 head = Align16(u32(sizeof(QueuedDraw)));
-  const u32 vs_regs_bytes = Align16(q.vsCount * 2u);
-  const u32 ps_regs_bytes = Align16(q.psCount * 2u);
-  const u32 size = head + vs_regs_bytes + q.vsCount * 16u + ps_regs_bytes +
-                   q.psCount * 16u + Align16(q.upBytes);
+  const u32 vs_regs_bytes = Align16(vs_count * 2u);
+  const u32 ps_regs_bytes = Align16(ps_count * 2u);
+  const u32 size = head + vs_regs_bytes + vs_count * 16u + ps_regs_bytes +
+                   ps_count * 16u + Align16(up_bytes);
+  // The record is made where it is sent from: nothing of it is copied twice,
+  // and what CaptureGuestDrawState fills is not cleared first.
+  static_assert(std::is_trivially_copyable_v<QueuedDraw> &&
+                alignof(QueuedDraw) <= 16);
   auto write = [&](u8 *p) {
-    std::memcpy(p, &q, sizeof(q));
+    auto &q = *reinterpret_cast<QueuedDraw *>(p);
+    q.device_guest = device_guest;
+    q.primitive_type = primitive_type;
+    q.name = name;
+    q.args = args;
+    bd::gpu::CaptureGuestDrawState(device_guest, q.guest);
+    q.vsRegs = vs_cap.regs;
+    q.vsCount = u16(vs_count);
+    q.psRegs = ps_cap.regs;
+    q.psCount = u16(ps_count);
+    q.up = up_bytes ? *up : UpVertices{};
+    q.upBytes = up_bytes;
     u8 *at = p + head;
-    std::memcpy(at, vs_cap.reg, q.vsCount * 2u);
+    std::memcpy(at, vs_cap.reg, vs_count * 2u);
     at += vs_regs_bytes;
-    std::memcpy(at, vs_cap.values, q.vsCount * 16u);
-    at += q.vsCount * 16u;
-    std::memcpy(at, ps_cap.reg, q.psCount * 2u);
+    std::memcpy(at, vs_cap.values, vs_count * 16u);
+    at += vs_count * 16u;
+    std::memcpy(at, ps_cap.reg, ps_count * 2u);
     at += ps_regs_bytes;
-    std::memcpy(at, ps_cap.values, q.psCount * 16u);
-    at += q.psCount * 16u;
-    if (q.upBytes)
-      std::memcpy(at, up_src, q.upBytes);
+    std::memcpy(at, ps_cap.values, ps_count * 16u);
+    at += ps_count * 16u;
+    if (up_bytes)
+      std::memcpy(at, up_src, up_bytes);
   };
 
   bd::gpu::rq::RunDraw(size, write, [](const u8 *data, u32 /*size*/) {
@@ -357,6 +529,10 @@ void IssueDraw(u32 device_guest, u32 primitive_type, const char *name,
       auto alloc = bd::gpu::UploadBytesByteSwap32(at, q.upBytes, 4);
       q.args.is_up = BindUpVertices(alloc, q.primitive_type, q.up.va,
                                     q.up.count, q.up.stride);
+      if (q.args.is_up && q.up.count == q.args.vertexOrIndexCount) {
+        q.args.upVertices = alloc.memory;
+        q.args.upStride = q.up.stride;
+      }
     }
     DispatchDraw(q.device_guest, q.primitive_type, q.name, q.args, &pre);
   });

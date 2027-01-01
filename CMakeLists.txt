@@ -360,14 +360,46 @@ if(REBLUE_SWITCH AND NOT REBLUE_SWITCH_CHECK_ONLY)
     if(EXISTS "${REBLUE_SWITCH_APP_ICON}")
         set(reblue_nro_icon ICON "${REBLUE_SWITCH_APP_ICON}")
     endif()
+    # The guest's separate multiplies and adds stay separate (GCC fuses them by default: sub_82279250's copy differed
+    # from its original by that), and a guest address may be read with another type than it was written with. The
+    # link repeats both for the LTO stage.
+    foreach(_exact_target reblue_recomp reblue_common reblue)
+        if(TARGET ${_exact_target})
+            target_compile_options(${_exact_target} PRIVATE -ffp-contract=off -fno-strict-aliasing)
+        endif()
+    endforeach()
+    target_link_options(reblue PRIVATE -ffp-contract=off -fno-strict-aliasing)
+
+    # What LTO and PGO reach. FFmpeg gets the profile alone too: its assembly refers to tables in its C files.
+    set(_opt_targets reblue_recomp reblue_common reblue)
+    set(_opt_pgo_only "")
+    if(REBLUE_SWITCH_OPT_LIBS)
+        list(APPEND _opt_targets plume rexcore rexfilesystem rexinput rexaudio rexruntime)
+        # rexui and the Xenos plugin declare Vulkan's entry points as functions, plume (volk) as variables of the same
+        # names: LTO refuses the two together. Neither runs in a frame, so they get the profile alone.
+        set(_opt_pgo_only rexui rexgpu-xenos libavutil libavcodec)
+        # Kept out of LTO: files with functions in top-level assembly, those that define a symbol only libnx, libc or
+        # the linker's --wrap refers to, and what the exception handler calls.
+        set(_no_lto_core exception_handler_switch.cpp fiber_switch.cpp threading_switch.cpp seh_switch.cpp
+            guest_memory_switch.cpp switch_libc_supplement.c)
+        list(TRANSFORM _no_lto_core PREPEND "${REXSDK_DIR}/src/core/")
+        foreach(_f IN LISTS _no_lto_core ITEMS "${REXSDK_DIR}/src/system/xmemory.cpp")
+            if(NOT EXISTS "${_f}")
+                message(FATAL_ERROR "reblue: ${_f} is gone; look at the list of files kept out of LTO")
+            endif()
+        endforeach()
+        set_property(SOURCE ${_no_lto_core} TARGET_DIRECTORY rexcore APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+        set_property(SOURCE "${REXSDK_DIR}/src/system/xmemory.cpp" TARGET_DIRECTORY rexruntime
+                     APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+    endif()
     if(REBLUE_SWITCH_LTO)
-        foreach(_lto_target reblue_recomp reblue_common reblue)
+        foreach(_lto_target IN LISTS _opt_targets)
             if(TARGET ${_lto_target})
                 target_compile_options(${_lto_target} PRIVATE -flto -fno-fat-lto-objects)
             endif()
         endforeach()
         target_link_options(reblue PRIVATE -flto=${REBLUE_SWITCH_LTO_JOBS} -flto-partition=balanced)
-        message(STATUS "reblue: LTO on the game code and re:Blue (${REBLUE_SWITCH_LTO_JOBS} jobs)")
+        message(STATUS "reblue: LTO on ${_opt_targets} (${REBLUE_SWITCH_LTO_JOBS} jobs)")
     endif()
     if(REBLUE_PGO)
         get_filename_component(_pgo_dir "${REBLUE_PGO_DIR}" ABSOLUTE)
@@ -391,7 +423,7 @@ if(REBLUE_SWITCH AND NOT REBLUE_SWITCH_CHECK_ONLY)
         else()
             message(FATAL_ERROR "REBLUE_PGO must be empty, generate or use (got ${REBLUE_PGO})")
         endif()
-        foreach(_pgo_target reblue_recomp reblue_common reblue)
+        foreach(_pgo_target IN LISTS _opt_targets _opt_pgo_only)
             if(TARGET ${_pgo_target})
                 target_compile_options(${_pgo_target} PRIVATE ${_pgo_flags})
             endif()

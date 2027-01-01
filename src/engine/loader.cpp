@@ -38,9 +38,12 @@ static_assert(offsetof(Loader_t, slots) == 0x90);
 
 } // namespace
 
+// The icon's task stays alive once made; what shows it is the fade, as in
+// Loader::vf03 (0x82129660).
 bool Loader::NowLoading() const {
   const auto *self = Self<Loader_t>();
-  return self && static_cast<u32>(self->nowLoading) != 0;
+  return self && static_cast<u32>(self->nowLoading) != 0 &&
+         static_cast<f32>(self->iconFade) > 0.0f;
 }
 
 D2AnimeTask Loader::NowLoadingAnime() const {

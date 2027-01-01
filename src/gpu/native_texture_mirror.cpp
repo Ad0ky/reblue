@@ -29,6 +29,9 @@
 #include "gpu/device.h"
 #include "gpu/host_resource_heap.h"
 #include "gpu/lookup_cache.h"
+#include "gpu/depth_first.h"
+#include "gpu/pass_timer.h"
+#include "gpu/texture_alpha.h"
 #include "gpu/texture_upload.h"
 
 namespace bd::gpu {
@@ -267,7 +270,8 @@ GuestTexture *BuildCubeMirror(const MirrorLayout &L, const u8 *src,
 // levels. nullptr leaves the caller on the single-level path.
 GuestTexture *BuildMippedMirror(const MirrorLayout &L,
                                 const xe::xe_gpu_texture_fetch_t &fetch,
-                                std::vector<u8> &base_staging) {
+                                std::vector<u8> &base_staging,
+                                BlockAlpha look_at, bool &opaque) {
   const auto *mip_src = bd::mem::at<const u8>(fetch.mip_address << 12);
   const u32 mip_max_level = std::min<u32>(
       fetch.mip_max_level, rex::log2_floor(std::max(L.width, L.height)));
@@ -326,6 +330,8 @@ GuestTexture *BuildMippedMirror(const MirrorLayout &L,
     }
     mip_levels.push_back(
         {dst.data(), dst.size(), lw, lh, dst_row_width_texels});
+    opaque = opaque &&
+             ImageIsOpaque(look_at, dst.data(), dst_row, u32(lwb), u32(lhb));
   }
 
   return BuildBCMirrorTexture2DMips(L.width, L.height, u32(L.format),
@@ -378,7 +384,17 @@ GuestTexture *Build2DMirror(const MirrorLayout &L, const u8 *src,
   std::vector<u8> staging(FaceStagingSize(L), 0u);
   UntileFace(L, src, staging.data(), L.pack_off_x, L.pack_off_y);
 
-  GuestTexture *tex = BuildMippedMirror(L, fetch, staging);
+  // Whether every texel of every level has alpha 1 (depth_first.h).
+  BlockAlpha look_at = BlockAlpha::kNone;
+  if (depth_first::Enabled() || pass_timer::CountsHiddenDraws())
+    look_at = fetch.format == xe::TextureFormat::k_DXT1     ? BlockAlpha::kBC1
+              : fetch.format == xe::TextureFormat::k_DXT2_3 ? BlockAlpha::kBC2
+              : fetch.format == xe::TextureFormat::k_DXT4_5 ? BlockAlpha::kBC3
+                                                            : BlockAlpha::kNone;
+  bool opaque = ImageIsOpaque(look_at, staging.data(), L.staging_row_bytes,
+                              L.block_w, L.block_h);
+
+  GuestTexture *tex = BuildMippedMirror(L, fetch, staging, look_at, opaque);
   if (!tex) {
     tex = BuildBCMirrorTexture(L.width, L.height, u32(L.format),
                                       staging.data(), staging.size(),
@@ -390,6 +406,8 @@ GuestTexture *Build2DMirror(const MirrorLayout &L, const u8 *src,
             guest_va, L.width, L.height, u32(L.format));
     return nullptr;
   }
+
+  tex->opaque = opaque;
 
   const bool is_cube_atlas =
       std::strncmp(bd::mem::str(name_va), "cube_", 5) == 0 && dxt &&

@@ -7,6 +7,8 @@
  * @license   BSD 3-Clause License
  *            See LICENSE file in the project root for full license text.
  */
+#include "engine/anim_sample.h"
+#include "engine/draw_prefetch.h"
 #include "engine/fast_forward.h"
 #include "engine/frame_interp.h"
 #include <rex/cvar.h>
@@ -52,6 +54,7 @@
 #include "engine/settings.h"
 #include "engine/state_layout.h"
 #include "engine/visibility.h"
+#include "core/live_ptr.h"
 #include "engine/virtual_buttons.h"
 #include "gpu/gpu.h"
 #include "core/logging.h"
@@ -609,9 +612,9 @@ bool ReflectSlotView(u32 va) {
 }
 
 bool InShadowDepthPass() {
-  auto *view = bd::mem::try_at<be_u32>(bd::engine::addr::kRenderView);
-  auto *sun = bd::mem::try_at<be_u32>(bd::engine::addr::kShadowLightView);
-  auto *cube = bd::mem::try_at<be_u32>(bd::engine::addr::kCubeShadowLightView);
+  auto *view = bd::mem::live_at<be_u32>(bd::engine::addr::kRenderView);
+  auto *sun = bd::mem::live_at<be_u32>(bd::engine::addr::kShadowLightView);
+  auto *cube = bd::mem::live_at<be_u32>(bd::engine::addr::kCubeShadowLightView);
   if (!view)
     return false;
   bool isSun = sun != nullptr;
@@ -1736,7 +1739,9 @@ REX_HOOK_RAW(bdAnimationUpdate) {
     vo->cursor = length;
     vo->cursorRate = 0.0f;
   }
+  const u32 before = bd::engine::pose::ObjectBegin(base, lodObject);
   __imp__bdAnimationUpdate(ctx, base);
+  bd::engine::pose::ObjectEnd(before);
   if (hold)
     vo->cursorRate = cursorRate;
 }
@@ -1744,10 +1749,21 @@ REX_HOOK_RAW(bdAnimationUpdate) {
 // A slot's keyframe sample (r3 its pose buffer, r4 the skeleton, r5 the
 // clip, f1 the time): see bdAnimationUpdate above.
 REBLUE_HOT_DECLARE(sub_82289888)
+namespace {
+// Natively, and ahead of time on a second core, or by the game's code
+// (anim_sample.cpp).
+void SamplePose(PPCContext &ctx, u8 *base) {
+  if (bd::engine::pose::Sample(ctx, base))
+    return;
+  REBLUE_HOT_CALL(sub_82289888)(ctx, base);
+  bd::engine::pose::Sampled(base);
+}
+} // namespace
+
 REX_HOOK_RAW(sub_82289888) {
   const u32 object = t_animObject;
   if (!object || !t_animFar) {
-    REBLUE_HOT_CALL(sub_82289888)(ctx, base);
+    SamplePose(ctx, base);
     return;
   }
   const u32 buffer = ctx.r3.u32, skeleton = ctx.r4.u32, clip = ctx.r5.u32;
@@ -1757,7 +1773,7 @@ REX_HOOK_RAW(sub_82289888) {
                   ? bd::mem::try_at<u8>(buffer)
                   : nullptr;
   if (!guest) {
-    REBLUE_HOT_CALL(sub_82289888)(ctx, base);
+    SamplePose(ctx, base);
     return;
   }
   const size_t size = size_t(bones) * kPoseBytesPerBone;
@@ -1773,7 +1789,7 @@ REX_HOOK_RAW(sub_82289888) {
       return;
     }
   }
-  REBLUE_HOT_CALL(sub_82289888)(ctx, base);
+  SamplePose(ctx, base);
   std::lock_guard lock(g_poseMutex);
   PoseCopy &c = g_poseCopies[key];
   c.skeleton = skeleton;
@@ -3072,8 +3088,8 @@ constexpr double kPixelsPerRadian = 690.0;
 // bdSceneNodeCullTraverse moves it for the frustum test. Negative when unknown.
 double CasterPixels(const PPCContext &ctx, double worldRadius,
                     const float eye[3], double pixelsPerRadian) {
-  const auto *m = bd::mem::try_at<be_f32>(ctx.r5.u32);
-  const auto *c = bd::mem::try_at<be_f32>(ctx.r3.u32 + 20);
+  const auto *m = bd::mem::live_at<be_f32>(ctx.r5.u32);
+  const auto *c = bd::mem::live_at<be_f32>(ctx.r3.u32 + 20);
   if (!m || !c)
     return -1.0;
   const float cx = c[0], cy = c[1], cz = c[2];
@@ -3101,8 +3117,8 @@ bool SkipSmallReflectionObject(const PPCContext &ctx) {
     bd::engine::vis::NoteReflectionDraw();
   if (!height || minPixels <= 0.0 || !bd::engine::ReflectionPassEye(eye))
     return false;
-  const auto *radius = bd::mem::try_at<be_f32>(ctx.r3.u32 + 32);
-  const auto *scale = bd::mem::try_at<be_f32>(ctx.r6.u32 + 44);
+  const auto *radius = bd::mem::live_at<be_f32>(ctx.r3.u32 + 32);
+  const auto *scale = bd::mem::live_at<be_f32>(ctx.r6.u32 + 44);
   if (!radius || !scale)
     return false;
   const double worldRadius = double(float(*radius)) * double(float(*scale));
@@ -3119,8 +3135,8 @@ bool SkipSmallShadowCaster(const PPCContext &ctx) {
   static const double minPixels = REXCVAR_GET(bd_shadow_min_pixels);
   if (!InShadowDepthPass())
     return false;
-  const auto *radius = bd::mem::try_at<be_f32>(ctx.r3.u32 + 32);
-  const auto *scale = bd::mem::try_at<be_f32>(ctx.r6.u32 + 44);
+  const auto *radius = bd::mem::live_at<be_f32>(ctx.r3.u32 + 32);
+  const auto *scale = bd::mem::live_at<be_f32>(ctx.r6.u32 + 44);
   if (!radius || !scale)
     return false;
   const double texel =
@@ -3171,6 +3187,7 @@ REX_HOOK_RAW(bdSceneNodeDrawSingle) {
   if (SkipSmallShadowCaster(ctx) || SkipSmallReflectionObject(ctx) ||
       bd::engine::vis::NodeHidden(ctx))
     return;
+  bd::engine::draw_prefetch::Draw(base, ctx.r3.u32);
   NodeDrawScope scope(ctx.r4.u32);
   REBLUE_HOT_CALL(bdSceneNodeDrawSingle)(ctx, base);
 }
@@ -3842,6 +3859,7 @@ void FrameProfileReport(i64 now) {
 namespace bd::engine {
 void FrameProfileStepBegin() {
   g_mainSteps.fetch_add(1, std::memory_order_relaxed);
+  pose::StepBegin();
   if (!FrameProfileOn())
     return;
   FrameProfile &p = g_fp;

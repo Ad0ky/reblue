@@ -68,6 +68,7 @@ Most options are in the game's own **Settings** menu. On the Switch it leaves ou
 | Option | Default | What it does |
 | :--- | :---: | :--- |
 | `bd_shadow_distance` | 1.0 | How far sun shadows reach. 2.0 removes most of the shadow pop-in and costs some speed in busy areas. |
+| `bd_dof_strength` | 0 | The background blur (depth of field): 0 = off, 1.0 = as the game has it. Off saves graphics time. Also in the options: Graphics, Depth of Field. |
 | `bd_shadow_update_interval` | 1 | The sun shadow map is redrawn every Nth frame. 2 or more is faster, but shadows of moving characters can flicker. |
 | `bd_shadow_min_pixels` | 4.0 | Objects smaller than this on screen cast no shadow. Lower it if mid-sized shadows go missing. |
 | `bd_reflection_update_interval` | 2 | Water reflections are redrawn every Nth frame. 1 redraws them every frame. |

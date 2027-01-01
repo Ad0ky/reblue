@@ -147,6 +147,24 @@ ABI_KEEP = {f'r{i}' for i in range(14, 32)} | {f'f{i}' for i in range(14, 32)}
 ABI_END = {'r1'} | ABI_RETS | ABI_KEEP
 
 
+# Lines a copy gets that the game's code does not have: (label, the line in its block to follow, the line). They must
+# leave the registers and guest memory as the game's code would have them.
+INSERTS = {
+    # The nodes a few steps ahead in last frame's walk (engine/draw_prefetch.h).
+    'bdSceneNodeCullTraverse': [('loc_822824F0:', '\tcr6.compare<uint32_t>(r30.u32, 0, xer);',
+                                 '\tREBLUE_PREFETCH_NODES(r31.u32, r30.u32, r28.u32);')],
+    # The bones a draw's command list names (r16 words at r1+832), before their matrices are copied one by one: a
+    # function call and a few tests later (engine/draw_prefetch.h).
+    'bdSceneNodeDrawSingle': [('loc_82280DE0:', '\tif (cr6.eq) goto loc_8228068C;',
+                               '\tREBLUE_PREFETCH_BONES(l_r1.u32 + 832, r16.u32, l_r1.u32 + 268);'),
+                              # Then all but the last of those copies at once (64 bytes each, ~150 instructions
+                              # and four calls in the recompiled loop); the loop does the last one, so every
+                              # register it leaves is its own.
+                              ('loc_82280DE0:', '\tl_r9.u64 = r16.u64;',
+                               '\tREBLUE_COPY_BONES(l_r8, l_r11, l_r9, l_r1.u32 + 268);')],
+}
+
+
 def localize(name, body, volatile=False, abi=False):
     # volatile: guest memory keeps the recompiled code's volatile accesses
     # (REBLUE_VLOAD/VSTORE in hot_natives.cpp); only the registers become
@@ -243,6 +261,14 @@ def localize(name, body, volatile=False, abi=False):
     for i, line in enumerate(out):
         final.append(line.replace(' @ABI@', '').replace('@WB@', wb(wbs[i])).replace('@RL@', rl(rls[i])))
     final, owed = speculate_flush(final)
+    for label, after, line in INSERTS.get(name, ()):
+        at = [i for i, l in enumerate(final) if l == label]
+        block = final[at[0] + 1:] if len(at) == 1 else []
+        block = block[:next((i for i, l in enumerate(block) if LABEL.match(l)), len(block))]
+        if block.count(after) != 1:
+            print(f'localize: {name}: no place for {line.strip()} (the generated code changed)', file=sys.stderr)
+            continue
+        final.insert(final.index(after, at[0]) + 1, line)
 
     head = [f'// {name}: {len(regs)} registers localized, {len(callees)} callees, '
             f'{len(loop_heads)} loop heads, ' + ('changed-only syncs' if exact else 'full syncs'),
@@ -440,8 +466,9 @@ def _switch_comes_first(lines, start, labels, frontier=None):
 
 def _fusion_sets(lines):
     """Registers a vector multiply writes, and registers a vector add or
-    subtract reads, anywhere in the copy. The game code is compiled with
-    GCC's default contraction, which fuses a multiply into the add or
+    subtract reads, anywhere in the copy. The game code was compiled with
+    GCC's default contraction until 2026-12-30 (now -ffp-contract=off, so this
+    is only cautious), which fuses a multiply into the add or
     subtract it feeds (one rounding instead of two); a checked operation
     keeps its values apart and could not fuse, so a multiply whose result
     may reach an add or subtract, or an add or subtract that may read a

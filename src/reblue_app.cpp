@@ -49,6 +49,7 @@
 #include "platform/platform.h"
 #include "platform/switch_tuning.h"
 #if defined(__SWITCH__)
+#include "platform/switch/denormal_census.h"
 #include "platform/switch/pgo_stream.h"
 #endif
 #include "vfs/vfs.h"
@@ -285,6 +286,9 @@ void ReblueApp::OnPostInitLogging() {
 #if defined(__SWITCH__)
   // The instrumented build's branch counts (REBLUE_PGO=generate); else nothing.
   bd::platform::PgoStart();
+  // The denormal census build's counts (tools/switch/denormal_census.py); else
+  // nothing.
+  bd::platform::DenormalCensusStart();
 #endif
 
   // Devmode aims dumps and captures at the game folder, which the SDK mounts

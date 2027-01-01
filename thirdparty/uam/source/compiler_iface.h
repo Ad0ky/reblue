@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <memory>
 
 #include <stdio.h>
@@ -55,6 +56,9 @@ public:
 	// in steps of 8 (the per-thread allocation unit, which sets how many warps an SM holds), then less code. nullptr
 	// when it does not compile.
 	static std::unique_ptr<DekoCompiler> CompileBest(pipeline_stage stage, const char* glsl, int optLevel = 3);
+	// re:Blue (2026-12-31): asks CompileBest to stop trying (uam::interrupt); whether the last one did.
+	static std::atomic<bool> s_interrupt;
+	static bool s_gaveUp;
 
 	// banjo-nx (2026-10-18): the codegen of another compiler's TGSI (its GLSL program must outlive this one, or be
 	// handed over: TakeGlslProgram).

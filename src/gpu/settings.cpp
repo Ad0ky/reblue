@@ -102,11 +102,17 @@ REXCVAR_DEFINE_BOOL(bd_ntsc_filter, false, kCvarGroup,
                     "db_posteffect record disables it, so it only shows up in "
                     "the Battle Viewer, where it strobes the whole screen.");
 
-// Not a preset member: how much depth-of-field a player wants is taste, and it
-// costs the same at every setting.
-REXCVAR_DEFINE_DOUBLE(bd_dof_strength, 1.0, kCvarGroup,
+// Not a preset member: how much depth-of-field a player wants is taste. It
+// costs the same at every setting but 0, which leaves the passes out; the
+// Switch starts there.
+#if defined(__SWITCH__)
+constexpr double kDefaultDOFStrength = 0.0;
+#else
+constexpr double kDefaultDOFStrength = 1.0;
+#endif
+REXCVAR_DEFINE_DOUBLE(bd_dof_strength, kDefaultDOFStrength, kCvarGroup,
                       "Depth-of-field intensity, 1.0 = the game's own blur, "
-                      "0 = off.")
+                      "0 = off (its passes are not drawn).")
     .range(0.0, 1.0)
     .validator([](std::string_view v) {
       f64 d = 0;
@@ -169,6 +175,21 @@ std::string FormatCvar(bool v) { return v ? "true" : "false"; }
 
 constexpr f64 kShadowDistanceEpsilon = 0.01;
 
+#if defined(__SWITCH__)
+// A value past what the console can draw, from an old config or the console
+// command line, is held to the limit so the game still starts.
+template <typename T> T Limit(const char *name, T value, T most) {
+  if (value <= most)
+    return value;
+  BD_WARN("[config] {} = {} is more than the Switch can draw, using {}", name,
+          value, most);
+  return most;
+}
+#define REBLUE_SWITCH_LIMIT(name, most) Limit(#name, REXCVAR_GET(name), most)
+#else
+#define REBLUE_SWITCH_LIMIT(name, most) REXCVAR_GET(name)
+#endif
+
 } // namespace
 
 Settings &Settings::Get() {
@@ -182,7 +203,7 @@ void Settings::AdoptDOFStrength() {
   dofStrength_ = REXCVAR_GET(bd_dof_strength);
 }
 void Settings::AdoptShadowDistance() {
-  shadowDistance_ = REXCVAR_GET(bd_shadow_distance);
+  shadowDistance_ = REBLUE_SWITCH_LIMIT(bd_shadow_distance, kMaxShadowDistance);
 }
 void Settings::AdoptVsync() { vsync_ = REXCVAR_GET(bd_vsync); }
 void Settings::AdoptAspectRatio() {
@@ -191,7 +212,8 @@ void Settings::AdoptAspectRatio() {
 }
 void Settings::AdoptFOVOffset() { fovOffset_ = REXCVAR_GET(bd_fov_offset); }
 void Settings::AdoptShadowDimension() {
-  shadowDimension_ = REXCVAR_GET(bd_shadow_dimension);
+  shadowDimension_ =
+      REBLUE_SWITCH_LIMIT(bd_shadow_dimension, kMaxShadowDimension);
 }
 void Settings::AdoptPSOPrecache() {
   psoPrecache_ = REXCVAR_GET(bd_pso_precache);
@@ -204,11 +226,11 @@ void Settings::AdoptSceneColorR11G11B10() {
   sceneColorR11G11B10_ = REXCVAR_GET(bd_scene_color_r11g11b10);
 }
 void Settings::AdoptSuperSampling() {
-  superSampling_ = REXCVAR_GET(bd_supersampling);
+  superSampling_ = REBLUE_SWITCH_LIMIT(bd_supersampling, kMaxSuperSampling);
 }
 void Settings::AdoptMSAA() {
   const i32 was = msaa_;
-  msaa_ = REXCVAR_GET(bd_msaa);
+  msaa_ = REBLUE_SWITCH_LIMIT(bd_msaa, kMaxMSAA);
   if (msaa_ != was && msaa_ != 0)
     ReemitPredictions();
 }

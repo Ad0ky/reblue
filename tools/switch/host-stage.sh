@@ -100,20 +100,26 @@ rexglue="$(find thirdparty/rexglue-sdk/out "$host/sdk" -name rexglue -type f -pe
 # Codegen again only when one of its inputs changed: the manifest, the hook and
 # function configs, the executable or the code generator itself.
 codegen_key="$( { cat reblue_manifest.toml; find config -type f -print0 | sort -z | xargs -0 cat; \
-                  sha256sum assets/default.xex "$rexglue"; } | sha256sum | cut -d' ' -f1)"
+                  sha256sum assets/default.xex "$rexglue"; echo ignore-stamp; } | sha256sum | cut -d' ' -f1)"
 codegen_stamp="$host/codegen.key"
 if [ -f generated/sources.cmake ] && [ -f "$codegen_stamp" ] && [ "$(cat "$codegen_stamp")" = "$codegen_key" ]; then
     log "Codegen: up to date"
 else
     log "Codegen (recompiling default.xex)"
-    "$rexglue" codegen reblue_manifest.toml
+    # --ignore-stamp: rexglue's own check covers the manifest and the executable, not a change to the generator itself.
+    "$rexglue" codegen --ignore-stamp reblue_manifest.toml
     echo "$codegen_key" > "$codegen_stamp"
 fi
 [ -f generated/sources.cmake ] || die "codegen wrote no generated/sources.cmake"
 
 # The plain-memory build's changes come out first on every run (the steps below
 # read the generator's text); PLAIN_MEMORY=1 puts them back after the copies.
+python3 tools/switch/denormal_census.py "$root" --undo
 python3 tools/switch/plain_memory.py "$root" --undo
+# Integers and text the game copies through float registers, kept by the one-float-mode build. The same text for
+# every build (the conversions differ in rex/ppc/context.h), so nothing is compiled again for it.
+log "Exact single moves (tools/switch/single_moves.py)"
+python3 tools/switch/single_moves.py "$root"
 # Every run, not only after codegen: a hook added to the sources turns its call
 # sites back into plain calls. DIRECT_CALLS=0 restores all plain calls.
 log "Direct calls (tools/switch/direct_calls.py)"
@@ -131,6 +137,11 @@ python3 tools/switch/localize.py "$root"
 if [ "${PLAIN_MEMORY:-0}" = 1 ]; then
     log "Plain guest memory (tools/switch/plain_memory.py)"
     python3 tools/switch/plain_memory.py "$root"
+fi
+# The census build's counters (tools/switch/denormal_census.py), last of all.
+if [ "${CENSUS:-0}" = 1 ]; then
+    log "Denormal census (tools/switch/denormal_census.py)"
+    python3 tools/switch/denormal_census.py "$root"
 fi
 
 # ---------------------------------------------------------------- shaders
@@ -190,7 +201,9 @@ if [ "${DEKO3D:-1}" = 1 ]; then
     fi
     # uam on this machine: the variants the console would compile, compiled here into the build's DKSH cache
     # (make_dk_shaders.py --uam-variants). The flags must be the console's (bd_deko3d_uam_flags' default).
-    uam_flags=431
+    # With the instruction order (bd_deko3d_shader_order: 65536 + 131072) and fewer registers
+    # (bd_deko3d_fewer_registers: 262144), with the order alone, and with neither.
+    uam_flags="459183 197039 431"
     uam_host="$host/uam-host"
     uam_src_key="$(find thirdparty/uam tools/switch/deko3d/uam_variants.cpp -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
     if [ ! -x "$uam_host/uam_variants" ] || [ "$(cat "$uam_host/src.key" 2>/dev/null)" != "$uam_src_key" ]; then
@@ -202,7 +215,7 @@ if [ "${DEKO3D:-1}" = 1 ]; then
             -o "$uam_host/uam_variants" || die "uam_variants build failed"
         echo "$uam_src_key" > "$uam_host/src.key"
     fi
-    dk_key="$( { echo "$shader_key"; sha256sum tools/switch/deko3d/*.py src/gpu/shaders/hlsl/*; \
+    dk_key="$( { echo "$shader_key"; sha256sum tools/switch/deko3d/*.py tools/switch/deko3d/known_switches.txt src/gpu/shaders/hlsl/*; \
                  echo "$spirv_cross_tag $uam_src_key $uam_flags"; } | sha256sum | cut -d' ' -f1)"
     dk_stamp="$host/deko3d_shaders.key"
     if [ -f "$host/deko3d_shaders.cpp" ] && [ -f "$dk_stamp" ] && [ "$(cat "$dk_stamp")" = "$dk_key" ]; then
@@ -216,7 +229,7 @@ if [ "${DEKO3D:-1}" = 1 ]; then
             "$host/hlsl" >/dev/null
         SPIRV_CROSS="$spirv_cross/build/spirv-cross" python3 tools/switch/deko3d/make_dk_shaders.py \
             --repo "$root" --hlsl-dump "$host/hlsl" --jobs "$JOBS" \
-            --uam-variants "$uam_host/uam_variants" --uam-flags "$uam_flags" \
+            --uam-variants "$uam_host/uam_variants" --uam-flags $uam_flags \
             --dxc "$root/thirdparty/XenosRecomp/thirdparty/dxc-bin/bin/x64/dxc-linux" \
             --out "$host/deko3d_shaders.cpp" || die "deko3d shaders failed"
         echo "$dk_key" > "$dk_stamp"

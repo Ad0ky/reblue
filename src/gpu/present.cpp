@@ -10,6 +10,8 @@
  *            See LICENSE file in the project root for full license text.
  */
 #include "gpu/frame.h"
+#include "gpu/depth_first.h"
+#include "gpu/hidden_draws.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +35,7 @@
 #include "platform/switch_tuning.h"
 #include "gpu/output.h"
 #include "gpu/pass_timer.h"
+#include "gpu/pipeline/pipeline_cache.h"
 #include "gpu/occlusion_proxy.h"
 #include "gpu/render_queue.h"
 #include "gpu/settings.h"
@@ -159,7 +162,8 @@ public:
                        st.copyBuffer.load(), st.copyUpload.load(), st.copyImage.load(), st.copyReadback.load(),
                        st.shaderCompiles.load(), st.shaderCacheHits.load(), st.descriptorWrites.load(),
                        st.descriptorSame.load(), st.descriptorInvalidates.load(), st.vertices.load(),
-                       st.vertexBytes.load()};
+                       st.vertexBytes.load(), st.depthFirstParts.load(), st.depthFirstDraws.load(),
+                       st.depthFirstVertices.load(), st.testDraws.load(), st.testVertices.load()};
     double d[std::size(now)];
     for (size_t i = 0; i < std::size(now); ++i) {
       d[i] = double(now[i] - dk_last_[i]);
@@ -176,6 +180,55 @@ public:
     BD_INFO("[deko3d] vertices per frame: {:.0f}k asked for by the draws (indices or vertices, times instances), "
             "{:.1f} MB of per-vertex data at those ({:.1f} bytes a vertex)",
             d[15] / frames / 1000.0, d[16] / frames / 1048576.0, d[15] > 0 ? d[16] / d[15] : 0.0);
+    if (depth_first::Enabled()) {
+      const auto f = depth_first::TakeStats();
+      BD_INFO("[depth-first] per frame: {:.0f} solid draws ({:.0f}k vertices) drawn ahead in {:.1f} parts, {:.0f} too small, {:.0f} of unknown size | building "
+              "draws left as they are: {:.0f} see-through texture, {:.0f} material, {:.0f} vertex colours, {:.0f} other "
+              "state, {:.0f} still to be looked at ({:.0f} reads) | lit draws not known to be solid: {:.0f}; refusals: blend {:.0f}, constants {:.0f}, colour format {:.0f}, changing buffers {:.0f}",
+              d[18] / frames, d[19] / frames / 1000.0, d[17] / frames, double(f.small) / frames, double(f.noBox) / frames, double(f.texture) / frames,
+              double(f.material) / frames, double(f.vertex) / frames, double(f.state) / frames,
+              double(f.waiting) / frames, double(f.verticesRead) / frames, double(f.seeThrough) / frames, double(f.blend) / frames, double(f.constants) / frames,
+              double(f.noColors) / frames, double(f.changing) / frames);
+    }
+    if (hidden_draws::Enabled()) {
+      const auto h = hidden_draws::TakeStats();
+      BD_INFO("[hidden-draws] {}: per frame {:.0f} character draws, {:.0f} tried first ({:.0f}k vertices), {:.0f} of "
+              "them left out ({:.0f}k vertices) | {:.0f} measured, {:.0f} of them empty | {:.0f} could not be tried | "
+              "conditional draws proven {} times, wrong {}",
+              h.on ? "on" : h.bad ? "off (the condition does not work)" : "proving", double(h.seen) / frames,
+              double(h.tried) / frames, d[21] / frames / 1000.0, double(h.hidden) / frames,
+              double(h.hiddenIndices) / frames / 1000.0, double(h.measured) / frames, double(h.empty) / frames,
+              double(h.unready) / frames, h.good, h.bad);
+    }
+    {
+      auto &c = g_target_copies;
+      BD_INFO("[target-copies] per frame: into fresh targets {:.2f} (left out "
+              "{:.2f}), resolved pictures out {:.2f} (handed over {:.2f}), in "
+              "{:.2f} (left out {:.2f})",
+              double(c.seeds) / frames, double(c.seedsSkipped) / frames,
+              double(c.out) / frames, double(c.handedOver) / frames,
+              double(c.in) / frames, double(c.inSkipped) / frames);
+      static constexpr const char *kKinds[] = {
+          "no quad with its own vertices", "another shader",
+          "a state that keeps pixels", "not covering the target", "no draw"};
+      for (u32 i = 0; i < u32(SeedReason::kCount); ++i) {
+        const auto &d = c.last[i];
+        if (c.reasons[i])
+          BD_INFO("[target-copies]   made for {:.2f}: {} (last: vs {:016X} ps "
+                  "{:016X} primitive {} x{}{}{}, colour control {:08X}, blend "
+                  "{:08X})",
+                  double(c.reasons[i]) / frames, kKinds[i], d.vs, d.ps,
+                  d.primitive, d.count, d.own ? ", own vertices" : "",
+                  d.depth ? ", depth target" : "", d.color, d.blend);
+      }
+      c = TargetCopyStats{};
+      const FoldStats f = TakeFoldStats();
+      BD_INFO("[fold-switches] pipelines looked up per frame: {:.1f} with the "
+              "switches decided, {:.1f} still without; made {}, failed {}, "
+              "queued {}",
+              double(f.folded) / frames, double(f.waiting) / frames, f.made,
+              f.failed, f.queued);
+    }
 #if REBLUE_UBO_CONSTANTS
     if (DeltaConstantsEnabled()) {
       u64 stages = 0, updates = 0, bytes = 0, regs = 0, misses = 0;
@@ -187,15 +240,15 @@ public:
     }
 #endif
     if (rq::Threaded()) {
-      u64 issued = 0, syncs = 0, sync_us = 0, full = 0;
-      rq::Stats(issued, syncs, sync_us, full);
-      BD_INFO("[render-queue] per frame: {:.0f} records, {:.1f} waits for the render thread ({:.2f} ms) | queue "
+      u64 issued = 0, batches = 0, syncs = 0, sync_us = 0, full = 0;
+      rq::Stats(issued, batches, syncs, sync_us, full);
+      BD_INFO("[render-queue] per frame: {:.0f} records in {:.0f} batches, {:.1f} waits for the render thread ({:.2f} ms) | queue "
               "full in the window: {} | waits by caller: {}",
-              double(issued) / frames, double(syncs) / frames, double(sync_us) / frames / 1000.0, full,
+              double(issued) / frames, double(batches) / frames, double(syncs) / frames, double(sync_us) / frames / 1000.0, full,
               rq::SyncSites(frames));
     }
   }
-  u64 dk_last_[17] = {};
+  u64 dk_last_[22] = {};
 #endif
 
   static double Ms(Clock::time_point a, Clock::time_point b) {
@@ -253,7 +306,7 @@ void PaceFrame(bool idle = false) {
   }
 }
 
-void AbandonFrame(VideoState &s, std::unique_lock<std::mutex> &lock) {
+void AbandonFrame(VideoState &s, std::unique_lock<StateMutex> &lock) {
   s.frame_present_committed = true;
   if (!s.command_list_open)
     return;
@@ -406,7 +459,9 @@ void Video::Clear(u32 flags, u32 color_argb, float depth, u32 stencil) {
   const bool clear_stencil = (flags & kClearStencil) != 0 && ds != nullptr;
   if (!clear_color && !clear_depth && !clear_stencil)
     return;
-  if (!BindDrawFramebufferLocked(clear_color))
+  g_seed_reason = SeedReason::kOther;
+  if (!BindDrawFramebufferLocked(clear_color, false,
+                                 clear_depth && clear_stencil))
     return;
   if (clear_color)
     s.command_list->clearColor(0, ArgbToRenderColor(color_argb));

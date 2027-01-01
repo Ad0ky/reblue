@@ -1,9 +1,9 @@
 diff --git a/plume_deko3d.cpp b/plume_deko3d.cpp
 new file mode 100644
-index 0000000..4f77c32
+index 0000000..fa2542e
 --- /dev/null
 +++ b/plume_deko3d.cpp
-@@ -0,0 +1,2196 @@
+@@ -0,0 +1,2303 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): device, memory, resources, shaders and pipelines. The command lists,
 +// the queue and the swapchain are in plume_deko3d_commands.cpp. docs/deko3d-renderer.md is the design; the facts about
@@ -890,6 +890,11 @@ index 0000000..4f77c32
 +            return false;
 +        memset(dkMemBlockGetCpuAddr(zeroBlock), 0, ZeroSize);
 +        zeroAddr = dkMemBlockGetGpuAddr(zeroBlock);
++        depthFirstBlock = makeBlock(4 * DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "depth-first constants");
++        if (depthFirstBlock) {
++            memset(dkMemBlockGetCpuAddr(depthFirstBlock), 0, 4 * DK_MEMBLOCK_ALIGNMENT);
++            depthFirstAddr = dkMemBlockGetGpuAddr(depthFirstBlock);
++        }
 +
 +        capabilities.geometryShader = true;
 +        capabilities.descriptorIndexing = true;
@@ -951,6 +956,8 @@ index 0000000..4f77c32
 +            destroyBlock(pushBlock);
 +        if (zeroBlock)
 +            destroyBlock(zeroBlock);
++        if (depthFirstBlock)
++            destroyBlock(depthFirstBlock);
 +        if (queue)
 +            dkQueueDestroy(queue);
 +        if (dk)
@@ -1322,9 +1329,15 @@ index 0000000..4f77c32
 +                compileWake.wait(lock, [this] { return compileStop || !compileQueue.empty(); });
 +                if (compileStop)
 +                    break;
-+                job = compileQueue.front();
-+                compileQueue.erase(compileQueue.begin());
++                // The compiles something waits for first (re:Blue 2026-12-31).
++                const auto next = std::find_if(compileQueue.begin(), compileQueue.end(),
++                                               [](const CompileJob *j) { return !j->background; });
++                const auto at = next != compileQueue.end() ? next : compileQueue.begin();
++                job = *at;
++                compileQueue.erase(at);
 +                compileCurrent = job;
++                uam::interrupt(false);
++                applyCompilePriority();
 +                compileCurrentStartNs = armTicksToNs(armGetSystemTick());
 +            }
 +            static const uam::Stage stages[] = {uam::Stage::Vertex, uam::Stage::TessCtrl, uam::Stage::TessEval,
@@ -1363,6 +1376,13 @@ index 0000000..4f77c32
 +            g_deko3dStats.shaderCompiles++;
 +            {
 +                std::lock_guard<std::mutex> lock(compileMutex);
++                if (r.interrupted && !compileStop) {
++                    compileCurrent = nullptr;
++                    compileReported = nullptr;
++                    compileQueue.push_back(job);
++                    applyCompilePriority();
++                    continue;
++                }
 +                if (compileReported == job)
 +                    logf("uam: the long compile ended after %.1f s (%s)",
 +                         double(armTicksToNs(armGetSystemTick()) - compileCurrentStartNs) / 1e9, r.ok ? "ok" : "failed");
@@ -1371,6 +1391,7 @@ index 0000000..4f77c32
 +                *job->dksh = std::move(r.dksh);
 +                *job->log = std::move(r.log);
 +                job->done = true;
++                applyCompilePriority();
 +            }
 +            compileDone.notify_all();
 +        }
@@ -1380,12 +1401,16 @@ index 0000000..4f77c32
 +        compileDone.notify_all();
 +    }
 +
++    static thread_local bool t_compileInBackground = false;
++    void Deko3DCompileInBackground() { t_compileInBackground = true; }
++
 +    bool Deko3DDevice::compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log) {
 +        CompileJob job;
 +        job.stage = stage;
 +        job.source = &source;
 +        job.dksh = &dksh;
 +        job.log = &log;
++        job.background = t_compileInBackground;
 +        // banjo-nx (2026-10-18): the waiting thread's priority, lent to the uam thread while it waits (the render
 +        // thread must not wait behind the game's threads for a low-priority compile).
 +        s32 waiterPriority = 0;
@@ -1395,10 +1420,11 @@ index 0000000..4f77c32
 +            std::lock_guard<std::mutex> lock(compileMutex);
 +            compileQueue.push_back(&job);
 +            lend = lend && compileThreadHandle != 0;
-+            if (lend) {
++            if (lend)
 +                compileWaiters.push_back(waiterPriority);
-+                applyCompilePriority();
-+            }
++            if (!job.background && compileCurrent && compileCurrent->background)
++                uam::interrupt(true);
++            applyCompilePriority();
 +        }
 +        compileWake.notify_one();
 +        std::unique_lock<std::mutex> lock(compileMutex);
@@ -1436,8 +1462,14 @@ index 0000000..4f77c32
 +    }
 +
 +    // compileMutex held: the uam thread at its own priority, or the highest a waiting thread has.
++    // re:Blue (2026-12-31): with only background compiles, at the game threads' (0x3B): below all else on its core.
 +    void Deko3DDevice::applyCompilePriority() {
-+        s32 priority = g_deko3dOptions.compilePriority;
++        if (g_deko3dOptions.compilePriority <= 0)
++            return;
++        bool wanted = compileCurrent && !compileCurrent->background;
++        for (const CompileJob *job : compileQueue)
++            wanted = wanted || !job->background;
++        s32 priority = wanted ? g_deko3dOptions.compilePriority : std::max(g_deko3dOptions.compilePriority, 0x3B);
 +        for (s32 p : compileWaiters)
 +            priority = std::min(priority, p);
 +        if (priority != compileAppliedPriority && compileThreadHandle != 0 &&
@@ -1500,8 +1532,32 @@ index 0000000..4f77c32
 +        "SharedConstants_raw[18][0]", "SharedConstants_raw[19][0]", "SharedConstants_raw[19][1]", "SharedConstants_raw[19][2]",
 +        "SharedConstants_raw[19][3]", "SharedConstants_raw[20][0]", "SharedConstants_raw[20][1]"};
 +
++    // re:Blue (2026-12-31): the first word of the stages' bool constants, as spirv-cross writes the read.
++    static const char kVsSwitchRead[] = "SharedConstants_raw[16u + uint(0u)].x";
++    static const char kPsSwitchRead[] = "SharedConstants_raw[16u + uint(1u)].x";
++
++    uint32_t Deko3DSwitchMask(const RenderShader *shader) {
++        if (!shader)
++            return 0;
++        const Deko3DShader *s = static_cast<const Deko3DShader *>(shader);
++        const std::string &glsl = s->glsl;
++        const std::string read = s->stage == DkStage_Vertex ? kVsSwitchRead : kPsSwitchRead;
++        uint32_t mask = 0;
++        for (size_t at = 0; (at = glsl.find(read, at)) != std::string::npos;) {
++            at += read.size();
++            if (glsl.compare(at, 3, " & ") != 0)
++                return ~0u;
++            char *end = nullptr;
++            const unsigned long bits = strtoul(glsl.c_str() + at + 3, &end, 10);
++            if (end == glsl.c_str() + at + 3 || *end != 'u')
++                return ~0u;
++            mask |= uint32_t(bits);
++        }
++        return mask;
++    }
++
 +    const DkShader *Deko3DDevice::loadVariant(const Deko3DShader *base, const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
-+                                              unsigned diagMode, const uint32_t *fold, int vertexMode) {
++                                              unsigned diagMode, const uint32_t *fold, int vertexMode, const uint32_t *switches) {
 +        // re:Blue (2026-11-17): experiment 64 replaces the whole shader, so only vertex shaders that read a position.
 +        if (diagMode == 64 && base->glsl.find("in_var_POSITION0") == std::string::npos)
 +            diagMode = 0;
@@ -1528,13 +1584,18 @@ index 0000000..4f77c32
 +        const bool folding = fold && g_deko3dOptions.foldVsMasks && shader->glsl.find("SharedConstants_raw[") != std::string::npos;
 +        if (folding)
 +            specKey = mixHash(specKey, fold, 7 * sizeof(uint32_t));
++        if (switches) {
++            specKey = mixHash(specKey, "switches", 8);
++            specKey = mixHash(specKey, switches, sizeof(*switches));
++        }
 +        if (diagBones)
 +            specKey = mixHash(specKey, "diagBones", 9);
 +        if (diagMode == 64)
 +            specKey = mixHash(specKey, "diagMinimalVs", 13);
 +        // vertexMode (depthOnlyVs): 1 a vertex shader (invariant position), 2 one for a depth-only pipeline (and the
 +        // outputs dropped).
-+        if (!g_deko3dOptions.depthOnlyVs || shader->glsl.find("gl_Position") == std::string::npos)
++        // re:Blue (2026-12-31): 3 (Deko3DPrepareTest) the outputs dropped, whatever that setting.
++        if ((!g_deko3dOptions.depthOnlyVs && vertexMode != 3) || shader->glsl.find("gl_Position") == std::string::npos)
 +            vertexMode = 0;
 +        if (vertexMode)
 +            specKey = mixHash(specKey, &vertexMode, sizeof(vertexMode));
@@ -1545,6 +1606,10 @@ index 0000000..4f77c32
 +            g_deko3dOptions.earlyAlpha && shader->glsl.find("#ifdef REBLUE_EARLY_ALPHA") != std::string::npos;
 +        if (earlyAlpha)
 +            specKey = mixHash(specKey, "earlyAlpha", 10);
++        const bool shadowGather =
++            g_deko3dOptions.shadowGather && shader->glsl.find("#ifdef REBLUE_SHADOW_GATHER") != std::string::npos;
++        if (shadowGather)
++            specKey = mixHash(specKey, "shadowGather", 12);
 +        {
 +            std::lock_guard<std::mutex> lock(shader->mutex);
 +            auto it = shader->known.find(specKey);
@@ -1568,6 +1633,14 @@ index 0000000..4f77c32
 +        // vertices of a warp all read the same constant address. Measures what the divergent constant reads cost; the
 +        // skinned models collapse. The text differs, so the variant compiles anew.
 +        bool patched = false;
++        // Before the early alpha's, as make_dk_shaders.py writes the texts of the build's DKSH cache.
++        if (shadowGather) {
++            const size_t eol = source.find('\n');
++            if (eol != std::string::npos) {
++                source.insert(eol + 1, "#define REBLUE_SHADOW_GATHER\n");
++                patched = true;
++            }
++        }
 +        if (earlyAlpha) {
 +            const size_t eol = source.find('\n');
 +            if (eol != std::string::npos) {
@@ -1582,14 +1655,14 @@ index 0000000..4f77c32
 +                patched = true;
 +            }
 +        }
-+        if (vertexMode) {
++        if (vertexMode == 1 || vertexMode == 2) {
 +            const size_t eol = source.find('\n');
 +            if (eol != std::string::npos) {
 +                source.insert(eol + 1, "invariant gl_Position;\n");
 +                patched = true;
 +            }
 +        }
-+        if (vertexMode == 2) {
++        if (vertexMode >= 2) {
 +            // Statements "out_var_X = ...;" / "out_var_X.y = ...;" on a line of their own (spirv-cross' form).
 +            std::string kept;
 +            kept.reserve(source.size());
@@ -1620,6 +1693,14 @@ index 0000000..4f77c32
 +                    at += to.size();
 +                    patched = true;
 +                }
++            }
++        }
++        if (switches) {
++            const std::string from = shader->stage == DkStage_Vertex ? kVsSwitchRead : kPsSwitchRead;
++            const std::string to = std::to_string(*switches) + "u";
++            for (size_t at = 0; (at = source.find(from, at)) != std::string::npos; at += to.size()) {
++                source.replace(at, from.size(), to);
++                patched = true;
 +            }
 +        }
 +        if (diagMode == 64) {
@@ -1875,6 +1956,14 @@ index 0000000..4f77c32
 +                haveFold = true;
 +            }
 +        }
++        // re:Blue (2026-12-31): the draw's switches, as constants 930 (vertex) and 931 (pixel): Deko3DSwitchMask.
++        const uint32_t *switches[3] = {};
++        for (uint32_t k = 0; k < desc.specConstantsCount; k++) {
++            if (desc.specConstants[k].index == 930)
++                switches[0] = &desc.specConstants[k].value;
++            else if (desc.specConstants[k].index == 931)
++                switches[2] = &desc.specConstants[k].value;
++        }
 +        for (int i = 0; i < 3; i++) {
 +            if (!stages[i])
 +                continue;
@@ -1883,7 +1972,7 @@ index 0000000..4f77c32
 +            const DkShader *s = loadVariant(stages[i], own ? vsSpec.data() : ownPs ? psSpec.data() : desc.specConstants,
 +                                            own ? uint32_t(vsSpec.size()) : ownPs ? uint32_t(psSpec.size())
 +                                                                                  : desc.specConstantsCount,
-+                                            0u, i == 0 && haveFold ? fold : nullptr, i == 0 ? (depthOnly ? 2 : 1) : 0);
++                                            0u, i == 0 && haveFold ? fold : nullptr, i == 0 ? (depthOnly ? 2 : 1) : 0, switches[i]);
 +            if (!s) {
 +                ok = false;
 +                continue;
@@ -1894,7 +1983,7 @@ index 0000000..4f77c32
 +                d = loadVariant(stages[i], own ? vsSpec.data() : desc.specConstants,
 +                                own ? uint32_t(vsSpec.size()) : desc.specConstantsCount,
 +                                (g_deko3dOptions.diag & 64) ? 64u : 32u, haveFold ? fold : nullptr,
-+                                depthOnly ? 2 : 1);
++                                depthOnly ? 2 : 1, switches[i]);
 +                if (!d)
 +                    d = s;
 +                p->hasDiag = p->hasDiag || d != s;
@@ -1912,6 +2001,14 @@ index 0000000..4f77c32
 +            p->textures = p->textures || stages[i]->usage.textures;
 +        }
 +        p->valid = ok;
++        if (ok && !stages[1]) {
++            p->testBase = stages[0];
++            p->testSpec.assign(desc.specConstants, desc.specConstants + desc.specConstantsCount);
++            memcpy(p->testFold, fold, sizeof(fold));
++            p->testFolds = haveFold;
++            p->testHasSwitches = switches[0] != nullptr;
++            p->testSwitches = switches[0] ? *switches[0] : 0;
++        }
 +        p->primitive = toDk(desc.primitiveTopology);
 +
 +        dkRasterizerStateDefaults(&p->rasterizer);
@@ -2059,6 +2156,16 @@ index 0000000..4f77c32
 +        return p;
 +    }
 +
++    void Deko3DPrepareTest(RenderPipeline *pipeline) {
++        Deko3DGraphicsPipeline *p = static_cast<Deko3DGraphicsPipeline *>(pipeline);
++        if (!p || !p->valid || !p->testBase || p->testShader.load(std::memory_order_relaxed))
++            return;
++        p->testShader.store(p->device->loadVariant(p->testBase, p->testSpec.data(), uint32_t(p->testSpec.size()), 0u,
++                                                   p->testFolds ? p->testFold : nullptr, 3,
++                                                   p->testHasSwitches ? &p->testSwitches : nullptr),
++                            std::memory_order_release);
++    }
++
 +    std::unique_ptr<RenderPipeline> Deko3DDevice::createComputePipeline(const RenderComputePipelineDesc &desc) {
 +        auto p = std::make_unique<Deko3DComputePipeline>();
 +        p->type = Deko3DPipeline::Type::Compute;
@@ -2202,10 +2309,10 @@ index 0000000..4f77c32
 +};
 diff --git a/plume_deko3d.h b/plume_deko3d.h
 new file mode 100644
-index 0000000..7bd2f78
+index 0000000..dc98a41
 --- /dev/null
 +++ b/plume_deko3d.h
-@@ -0,0 +1,783 @@
+@@ -0,0 +1,917 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): plume's render interface on deko3d, the Switch's own GPU API, for
 +// Renut's renderer (docs/deko3d-renderer.md). MIT, as plume. deko3d is zlib (fincs, devkitPro); the shaders are compiled
@@ -2270,6 +2377,9 @@ index 0000000..7bd2f78
 +        // banjo-nx (2026-10-19): copy-engine and 2D-engine work, by kind (each fenced by Full barriers in Renut):
 +        // buffer copies, buffer-to-image (texture uploads), image-to-buffer (readbacks), image copies, resolves, blits.
 +        std::atomic<uint64_t> copyBuffer{0}, copyUpload{0}, copyReadback{0}, copyImage{0}, copyResolve{0}, copyBlit{0};
++        // re:Blue (2026-12-31): the solid draws drawn into the depth buffer ahead (Deko3DDrawDepthFirst).
++        std::atomic<uint64_t> depthFirstParts{0}, depthFirstDraws{0}, depthFirstVertices{0};
++        std::atomic<uint64_t> testDraws{0}, testVertices{0};
 +    };
 +    // banjo-nx (2026-10-19, render-thread proposal 13): read inline (no call per draw).
 +    extern Deko3DStats g_deko3dStats;
@@ -2292,6 +2402,7 @@ index 0000000..7bd2f78
 +        DkGpuAddr gpu = 0;
 +        uint8_t *cpu = nullptr;
 +        bool cpuCached = false;
++        uint64_t fixedSerial = 0;  // re:Blue (2026-12-31): Deko3DMarkFixedBuffer
 +
 +        Deko3DBuffer(Deko3DDevice *device, const RenderBufferDesc &desc);
 +        ~Deko3DBuffer() override;
@@ -2457,6 +2568,12 @@ index 0000000..7bd2f78
 +        const DkShader *diagShaders[3] = {};
 +        const DkShader *diagStageShaders[3] = {};
 +        bool hasDiag = false;
++        // re:Blue (2026-12-31, Deko3DPrepareTest): the vertex shader with only its position, once made, and how.
++        std::atomic<const DkShader *> testShader{nullptr};
++        const Deko3DShader *testBase = nullptr;
++        std::vector<RenderSpecConstant> testSpec;
++        uint32_t testFold[7] = {}, testSwitches = 0;
++        bool testFolds = false, testHasSwitches = false;
 +        uint32_t stageMask = 0;
 +        uint32_t shaderCount = 0;
 +        bool valid = false;
@@ -2542,6 +2659,67 @@ index 0000000..7bd2f78
 +        DkCmdBuf cmd = nullptr;
 +        DkCmdList list = 0;
 +        bool open = false;
++        // re:Blue (2026-12-31, Deko3DDrawDepthFirst): a command list recorded in several parts, submitted in order.
++        // Empty when it is the one above. While depthFirst.open, part depthFirst.part is still being recorded into
++        // depthFirst.cmd: the depth of the solid draws of the pass, before the part 'cmd' records.
++        std::vector<DkCmdList> parts;
++        // What a part recorded beside the pass has set so far, in a command buffer and constants of its own.
++        struct SidePart {
++            DkCmdBuf cmd = nullptr;
++            std::vector<std::pair<DkMemBlock, uint32_t>> memory;
++            size_t memoryUsed = 0;
++            bool viewDirty = false;
++            const Deko3DGraphicsPipeline *pipeline = nullptr;
++            const DkShader *shader = nullptr;
++            uint64_t groups[9] = {};
++            uint32_t vertexValid = 0;
++            DkBufExtents vertex[16]{};
++            DkGpuAddr index = 0;
++            DkIdxFormat indexFormat = DkIdxFormat_Uint16;
++            int restart = -1;
++            uint32_t restartIndex = 0;
++            uint64_t epoch = 0;
++            DkGpuAddr address = 0;  // of its constants, 4096 bytes, and its shared ones behind them
++            // What this list's updates so far leave there.
++            uint32_t constantsValid = 0, sharedValid = 0;
++            alignas(16) uint8_t constants[4096];
++            alignas(16) uint8_t shared[512];
++        };
++        struct DepthFirst {
++            bool open = false;
++            size_t part = 0;
++            uint32_t opened = 0;  // in this list
++            uint32_t channels = 0;  // of color, that its draws write
++            SidePart walls;   // the solid draws' depth
++            SidePart tests;   // then the draws Deko3DTestDraw tries against it
++            uint32_t testsHere = 0;  // in this part
++            // The last test, to draw again under its own condition (Deko3DConditionProof).
++            uint32_t lastTest = 0, lastCount = 0, lastStart = 0;
++            int32_t lastBase = 0;
++            DkPrimitive lastPrimitive = DkPrimitive_Triangles;
++        } depthFirst;
++        // The vertex buffers and the viewports as last set.
++        DkBufExtents vertexBuffers[16]{};
++        uint32_t vertexBuffersValid = 0;
++        RenderViewport viewportsSet[16]{};
++        bool nextReplaces = false;  // Deko3DNextDrawReplaces
++        void beforeDraw();
++        bool openDepthFirst();
++        void closeDepthFirst();
++        void addSideMemory(SidePart &side, size_t minimum);
++        bool beginSide(SidePart &side, DkGpuAddr address);
++        void sideDraw(SidePart &side, bool test, const DkShader *vertexShader, const void *constants, uint32_t constantsSize,
++                      const void *shared, uint32_t sharedFrom, uint32_t sharedSize, uint32_t indexCount, uint32_t startIndex,
++                      int32_t baseVertex, const uint64_t *changed);
++        // Samples-passed reports, 16 bytes each: tests from the front (the count before the first and after each),
++        // Deko3DMeasureDraw's pairs from ReportSplit, the proofs' pairs from ProofSplit.
++        static constexpr uint32_t ReportSplit = 4096, ProofSplit = 7168, ReportCount = 7424;
++        DkMemBlock reportBlock = nullptr;
++        DkGpuAddr reportAddr = 0;
++        uint32_t reportsTested = 0, reportsMeasured = 0, reportsProof = 0;
++        std::vector<uint32_t> proofTests;  // the test each proof is of
++        int nextCondition = -1, nextMeasure = -1;  // of the next indexed draw
++        void emitViewports(DkCmdBuf to, const RenderViewport *vps, uint32_t count);
 +        // Command memory: blocks reused from the start at each begin() (the application waits for the list's last
 +        // submission before it begins it again, as Vulkan requires).
 +        std::vector<std::pair<DkMemBlock, uint32_t>> memory;
@@ -2584,6 +2762,7 @@ index 0000000..7bd2f78
 +        bool descriptorsInvalidated = false;
 +        uint64_t descriptorEpoch = 0;
 +        const Deko3DFramebuffer *framebuffer = nullptr;
++        bool tiled = false;  // re:Blue (2026-12-31): tiled caching is on (setTiled)
 +        // Bound textures: the handles last bound per graphics stage, and the buffer the shared constants were last
 +        // found in (GPU range and CPU address).
 +        DkResHandle boundTex[3][32]{};
@@ -2659,6 +2838,7 @@ index 0000000..7bd2f78
 +        uint64_t statDraws = 0, statWindowDraws = 0;
 +        uint64_t statVertices = 0, statVertexBytes = 0;  // re:Blue (2026-11-13)
 +        void emitBarrier(DkBarrier mode, uint32_t invalidate);
++        void setTiled(const Deko3DFramebuffer *f);
 +        void flushBarriers() {
 +            if (pendingBarrier)
 +                emitBarrier(pendingBarrierMode, pendingBarrierInvalidate);
@@ -2747,6 +2927,7 @@ index 0000000..7bd2f78
 +            std::string *log;
 +            bool done = false;
 +            bool ok = false;
++            bool background = false;  // re:Blue (2026-12-31): Deko3DCompileInBackground's thread
 +        };
 +        std::vector<CompileJob *> compileQueue;
 +        // banjo-nx (2026-10-18): the uam thread's handle, the priorities of the threads waiting for a compile, and the
@@ -2788,6 +2969,10 @@ index 0000000..7bd2f78
 +        DkMemBlock texSizeBlock = nullptr;
 +        DkGpuAddr texSizeAddr = 0;
 +        static constexpr uint32_t TexSizeSize = 64 * 16;
++        // re:Blue (2026-12-31, Deko3DDrawDepthFirst): the vertex (4 KB) and shared (512 bytes) constants its draws read,
++        // updated in place by the command lists. 0: none.
++        DkMemBlock depthFirstBlock = nullptr;
++        DkGpuAddr depthFirstAddr = 0;
 +        // Zeros for missing vertex buffers (Vulkan's null buffer).
 +        DkMemBlock zeroBlock = nullptr;
 +        DkGpuAddr zeroAddr = 0;
@@ -2849,7 +3034,8 @@ index 0000000..7bd2f78
 +        // re:Blue (2026-11-12): diagMode, the variant with bd_deko3d_diag experiment 32's (or 64's) text change.
 +        // re:Blue (2026-11-14): fold, the vertex declaration masks (7 values, foldVsMasks) or null.
 +        const DkShader *loadVariant(const Deko3DShader *shader, const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
-+                                    unsigned diagMode = 0, const uint32_t *fold = nullptr, int vertexMode = 0);
++                                    unsigned diagMode = 0, const uint32_t *fold = nullptr, int vertexMode = 0,
++                                    const uint32_t *switches = nullptr);
 +        bool compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log);
 +        bool loadCode(const std::vector<uint8_t> &dksh, DkShader &shader, const char *what);
 +        void compileWorker();
@@ -2898,6 +3084,45 @@ index 0000000..7bd2f78
 +    bool Deko3DPushUniform(RenderCommandList *commandList, uint64_t address, uint32_t uboSize, uint32_t offset,
 +                           const void *data, uint32_t size);
 +    bool Deko3DSetSharedWords(RenderCommandList *commandList, const void *cpu, uint32_t size);
++    // re:Blue (2026-12-31): the depth of a solid draw before everything drawn since the first such draw of the pass, so
++    // what it hides is not shaded. Called with all the draw's state set, right before the indexed draw itself, which
++    // is recorded as ever. The caller answers for the draw: depth test LESS_EQUAL with writes, no stencil, and every
++    // pixel it covers replaced whole (in the color channels it writes). The same vertex shader runs both times, so the depths are the same bits.
++    // constants/shared: what the vertex shader's uniform bindings 0 and 2 hold, as the GPU has them; the shared block
++    // from 'sharedFrom' on. changed: a bit for each of the first 256 registers of 'constants' that may have changed since
++    // the last call of this function that returned true (null: compare them all). False: not possible (the draw goes on without). Ends by itself where the target changes, is
++    // cleared or is read, and at a draw that could tell the difference (one that writes depth and blends, or by another
++    // comparison, or uses stencil).
++    bool Deko3DDrawDepthFirst(RenderCommandList *commandList, const void *constants, uint32_t constantsSize,
++                              const void *shared, uint32_t sharedFrom, uint32_t sharedSize, uint32_t indexCount,
++                              uint32_t startIndex, int32_t baseVertex, const uint64_t *changed = nullptr);
++    // The caller's word that the next draw, whatever its blending, replaces every pixel it keeps whole (alpha 1): it
++    // does not end the above.
++    void Deko3DNextDrawReplaces(RenderCommandList *commandList);
++    // re:Blue (2026-12-31): whether an indexed draw would keep any pixel, found out by the GPU in the same frame, and the
++    // draw itself left out by the GPU when not. The draw is tried with only its position, against the depth buffer as it
++    // is once the pass's solid draws are in (Deko3DDrawDepthFirst: this opens such a part too), writing nothing, a little
++    // nearer than it is. What fails there fails in the pass, whose depth is the same or nearer. Called as
++    // Deko3DDrawDepthFirst; needs the pipeline's Deko3DPrepareTest. Returns the test's number in this list, or -1.
++    // 'conditional': the next indexed draw depends on it.
++    int Deko3DTestDraw(RenderCommandList *commandList, const void *constants, uint32_t constantsSize, const void *shared,
++                       uint32_t sharedFrom, uint32_t sharedSize, uint32_t indexCount, uint32_t startIndex,
++                       int32_t baseVertex, bool conditional, const uint64_t *changed = nullptr);
++    // Counts the samples the next indexed draw keeps. Returns the measurement's number in this list, or -1.
++    int Deko3DMeasureDraw(RenderCommandList *commandList);
++    // Once the GPU is through with the list, before its next begin(): the samples of a test or measurement (~0: none).
++    uint64_t Deko3DTestResult(const RenderCommandList *commandList, int test);
++    uint64_t Deko3DMeasureResult(const RenderCommandList *commandList, int measurement);
++    // The conditional draw is not one of deko3d's: each part with tests draws the last of them again (writing nothing)
++    // under its own condition. 'good': tests with samples whose second draw had some too; 'bad': had none.
++    void Deko3DConditionProof(const RenderCommandList *commandList, uint32_t &good, uint32_t &bad);
++    // The pipeline's vertex shader with only the position, for Deko3DTestDraw. Compiles: from a background thread.
++    void Deko3DPrepareTest(RenderPipeline *pipeline);
++    // Ends it here (something that counts pixels follows).
++    void Deko3DEndDepthFirst(RenderCommandList *commandList);
++    // A buffer whose contents, once visible to a draw, never change; its number, never given twice (0: not marked).
++    void Deko3DMarkFixedBuffer(RenderBuffer *buffer);
++    uint64_t Deko3DFixedBufferSerial(const RenderBuffer *buffer);
 +    // banjo-nx: the queue lost (dkQueueIsInErrorState).
 +    bool Deko3DDeviceLost(RenderDevice *device);
 +    // sa2-nx (2026-10-20, 1.0.3.1): the size the swapchain should have, the console display's (1920x1080 docked,
@@ -2965,6 +3190,14 @@ index 0000000..7bd2f78
 +        // EARLY_ALPHA_SHADERS): a quad whose four pixels the alpha test cuts out is discarded before the shader's
 +        // work (bd_deko3d_early_alpha).
 +        bool earlyAlpha = false;
++        // re:Blue (2026-12-31): REBLUE_SHADOW_GATHER defined in the pixel shaders that have it (tools/switch/deko3d/
++        // glsl_shadow_gather.py): the sun shadow's 2x2 footprints read with one gather each through sampler 0
++        // (clamp to edge), without the branch for the map's edge (bd_deko3d_shadow_gather).
++        bool shadowGather = false;
++        // re:Blue (2026-12-31): Maxwell's tiled caching (the screen drawn in tiles that stay in the GPU's L2) for the
++        // passes with colour and depth of at least 640 x 360: the tile's width and height in pixels, 0 off
++        // (bd_deko3d_tiled_cache).
++        uint32_t tiledCache = 0;
 +        // re:Blue (2026-11-12): GPU cost experiments, changing the picture, for measuring only (0 in play). Bits:
 +        // 1 the draws are not sent (their state still is), 2 every scissor is one pixel (no pixel work), 4 fragment
 +        // barriers do not wait (their cache invalidations stay), 8 every draw is cut to one primitive (3 vertices
@@ -2983,6 +3216,14 @@ index 0000000..7bd2f78
 +        bool diagCycle = false;
 +    };
 +    void Deko3DSetOptions(const Deko3DOptions &options);
++    // re:Blue (2026-12-31): the bits of the draw's first word of bool constants (the shared constants' [16].x for a
++    // vertex shader, [17].x for a pixel shader) that this shader tests. A pipeline given that word, masked, as
++    // specialization constant 930 (vertex) or 931 (pixel) gets the shader with the tests decided.
++    uint32_t Deko3DSwitchMask(const RenderShader *shader);
++    // re:Blue (2026-12-31): the calling thread's compiles can wait: they run below every other thread of the uam
++    // thread's core, after every other compile, and one that a compile needed now comes across starts again later.
++    // At the usual priority a minute of them kept the audio engine's threads from running, and a load with them.
++    void Deko3DCompileInBackground();
 +    // banjo-nx (2026-10-19, render-thread proposal 13): read inline (barriers() reads it per call).
 +    extern Deko3DOptions g_deko3dOptions;
 +    inline const Deko3DOptions &Deko3DGetOptions() { return g_deko3dOptions; }
@@ -2991,10 +3232,10 @@ index 0000000..7bd2f78
 +};
 diff --git a/plume_deko3d_commands.cpp b/plume_deko3d_commands.cpp
 new file mode 100644
-index 0000000..743fd6e
+index 0000000..e15feec
 --- /dev/null
 +++ b/plume_deko3d_commands.cpp
-@@ -0,0 +1,1481 @@
+@@ -0,0 +1,2040 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): command lists, the queue and the swapchain (plume_deko3d.cpp has the
 +// device). docs/deko3d-renderer.md section 4 maps each plume call to deko3d.
@@ -3052,6 +3293,14 @@ index 0000000..743fd6e
 +            device->destroyBlock(m.first);
 +        for (auto &t : transient)
 +            device->destroyBlock(t.first);
++        for (SidePart *side : {&depthFirst.walls, &depthFirst.tests}) {
++            if (side->cmd)
++                dkCmdBufDestroy(side->cmd);
++            for (auto &m : side->memory)
++                device->destroyBlock(m.first);
++        }
++        if (reportBlock)
++            device->destroyBlock(reportBlock);
 +    }
 +
 +    void Deko3DCommandList::addMemory(size_t minimum) {
@@ -3102,6 +3351,22 @@ index 0000000..743fd6e
 +        transientUsed = 0;
 +        open = true;
 +        list = 0;
++        parts.clear();  // re:Blue (2026-12-31): depth first
++        for (SidePart *side : {&depthFirst.walls, &depthFirst.tests}) {
++            side->constantsValid = side->sharedValid = 0;
++            if (!side->cmd)
++                continue;
++            dkCmdBufClear(side->cmd);
++            side->memoryUsed = 0;
++            addSideMemory(*side, 0);
++        }
++        reportsTested = reportsMeasured = reportsProof = 0;
++        proofTests.clear();
++        nextCondition = nextMeasure = -1;
++        depthFirst.open = false;
++        depthFirst.opened = 0;
++        nextReplaces = false;
++        vertexBuffersValid = 0;
 +
 +        graphicsPipeline = nullptr;
 +        computePipeline = nullptr;
@@ -3118,6 +3383,7 @@ index 0000000..743fd6e
 +        memset(uboBoundStages, 0, sizeof(uboBoundStages));
 +        memset(ssboBoundStages, 0, sizeof(ssboBoundStages));
 +        framebuffer = nullptr;
++        tiled = false;
 +        viewportCount = scissorCount = 0;
 +        indexAddress = 0;
 +        boundIndexFormat = DkIdxFormat_Uint16;
@@ -3152,8 +3418,12 @@ index 0000000..743fd6e
 +    }
 +
 +    void Deko3DCommandList::end() {
++        setTiled(nullptr);
++        closeDepthFirst();
 +        flushBarriers();
 +        list = dkCmdBufFinishList(cmd);
++        if (!parts.empty())
++            parts.push_back(list);
 +        open = false;
 +        // banjo-nx (2026-10-19, render-thread proposal 13): this list's draws into the totals.
 +        Deko3DStats &st = GetDeko3DStats();
@@ -3247,6 +3517,8 @@ index 0000000..743fd6e
 +        }
 +        if (Deko3DDiag(4) && mode == DkBarrier_Fragments)
 +            mode = DkBarrier_None;  // re:Blue (2026-11-12): diag experiment 4
++        if (tiled && mode != DkBarrier_None)
++            dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Flush);
 +        dkCmdBufBarrier(cmd, mode, invalidate);
 +        pendingBarrier = false;
 +        pendingBarrierMode = DkBarrier_None;
@@ -3395,9 +3667,47 @@ index 0000000..743fd6e
 +        }
 +    }
 +
++    // re:Blue (2026-12-31, Deko3DDrawDepthFirst): whether a draw could come out differently with the depth of later solid
++    // draws already there. Where a later solid draw S is in front of it, S replaces the pixel anyway, unless something
++    // still nearer came between the two and kept part of the pixel: a draw that writes depth but blends over what is
++    // there or leaves channels alone. Those see it, and so do a stencil write and depth written by a comparison that
++    // lets it grow. 'channels': the color channels the solid draws of the part write (the scene's leave alpha alone); a
++    // draw that writes another one leaves something they do not replace. 'replaces': the caller's word that this one
++    // blends with alpha 1.
++    static uint32_t channelsWritten(const Deko3DGraphicsPipeline *p) { return p->colorWrite.masks & 0xFu; }
++
++    static bool seesDepthFirst(const Deko3DGraphicsPipeline *p, bool replaces, uint32_t channels) {
++        const DkDepthStencilState &d = p->depthStencil;
++        if (channelsWritten(p) & ~channels)
++            return true;
++        if (d.stencilTestEnable)
++            return true;
++        if (!d.depthWriteEnable || !d.depthTestEnable)
++            return false;
++        if (d.depthCompareOp != DkCompareOp_Lequal && d.depthCompareOp != DkCompareOp_Less &&
++            d.depthCompareOp != DkCompareOp_Equal && d.depthCompareOp != DkCompareOp_Never)
++            return true;
++        if (channelsWritten(p) != channels)
++            return true;
++        const DkBlendState &b = p->blend[0];
++        return !replaces && (p->color.blendEnableMask & 1u) &&
++               !(p->blendCount && b.colorBlendOp == DkBlendOp_Add && b.alphaBlendOp == DkBlendOp_Add &&
++                 b.srcColorBlendFactor == DkBlendFactor_One && b.srcAlphaBlendFactor == DkBlendFactor_One &&
++                 b.dstColorBlendFactor == DkBlendFactor_Zero && b.dstAlphaBlendFactor == DkBlendFactor_Zero);
++    }
++
++    static void drawIfDifferent(DkCmdBuf cmd, DkGpuAddr address);  // below
++
++    void Deko3DCommandList::beforeDraw() {
++        if (depthFirst.open && seesDepthFirst(graphicsPipeline, nextReplaces, depthFirst.channels))
++            closeDepthFirst();
++        nextReplaces = false;
++    }
++
 +    void Deko3DCommandList::drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertex, uint32_t startInstance) {
 +        if (!graphicsPipeline || !graphicsPipeline->valid)
 +            return;
++        beforeDraw();
 +        flushDescriptorInvalidate();
 +        bindGraphicsBuffers();
 +        if (graphicsPipeline->boundTextures)
@@ -3417,6 +3727,7 @@ index 0000000..743fd6e
 +    void Deko3DCommandList::drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t startIndex, int32_t baseVertex, uint32_t startInstance) {
 +        if (!graphicsPipeline || !graphicsPipeline->valid || !indexAddress)
 +            return;
++        beforeDraw();
 +        // re:Blue (2026-10-26): primitive restart on strips, at the index format's all-ones index (plume's Vulkan back
 +        // end enables it for every strip pipeline; the Xbox 360's strips are full of 0xFFFF restarts). Without it a
 +        // restart index is drawn as a vertex: long triangles across the scene, smeared textures, many times the fill.
@@ -3441,8 +3752,19 @@ index 0000000..743fd6e
 +            indexCount = std::min<uint32_t>(indexCount, 3);
 +            instanceCount = std::min<uint32_t>(instanceCount, 1);
 +        }
++        // re:Blue (2026-12-31): Deko3DTestDraw, Deko3DMeasureDraw.
++        const int condition = nextCondition, measure = nextMeasure;
++        nextCondition = nextMeasure = -1;
++        if (measure >= 0)
++            dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, reportAddr + 16ull * (ReportSplit + uint32_t(measure)));
++        if (condition >= 0)
++            drawIfDifferent(cmd, reportAddr + 16ull * uint32_t(condition));
 +        if (!Deko3DDiag(1))  // re:Blue (2026-11-12): diag experiment 1
 +            dkCmdBufDrawIndexed(cmd, graphicsPipeline->primitive, indexCount, instanceCount, startIndex, baseVertex, startInstance);
++        if (condition >= 0)
++            drawIfDifferent(cmd, 0);
++        if (measure >= 0)
++            dkCmdBufReportCounter(cmd, DkCounter_SamplesPassed, reportAddr + 16ull * (ReportSplit + uint32_t(measure) + 1));
 +        ++statDraws;
 +        statVertices += uint64_t(indexCount) * instanceCount;
 +        statVertexBytes += uint64_t(indexCount) * instanceCount * graphicsPipeline->vertexBytes;
@@ -3716,6 +4038,8 @@ index 0000000..743fd6e
 +            const Deko3DBuffer *b = static_cast<const Deko3DBuffer *>(views[i].buffer.ref);
 +            extents[i] = (b && b->block) ? DkBufExtents{b->gpu + views[i].buffer.offset, std::max<uint32_t>(views[i].size, 4)}
 +                                         : DkBufExtents{device->zeroAddr, Deko3DDevice::ZeroSize};
++            vertexBuffers[startSlot + i] = extents[i];
++            vertexBuffersValid |= 1u << (startSlot + i);
 +        }
 +        if (count)
 +            dkCmdBufBindVtxBuffers(cmd, startSlot, extents, count);
@@ -3730,6 +4054,13 @@ index 0000000..743fd6e
 +
 +    void Deko3DCommandList::setViewports(const RenderViewport *vps, uint32_t count) {
 +        count = std::min<uint32_t>(count, 16);
++        if (vps != viewportsSet)
++            std::copy(vps, vps + count, viewportsSet);
++        depthFirst.walls.viewDirty = depthFirst.tests.viewDirty = true;
++        emitViewports(cmd, vps, count);
++    }
++
++    void Deko3DCommandList::emitViewports(DkCmdBuf cmd, const RenderViewport *vps, uint32_t count) {
 +        bool flipped = false;
 +        for (uint32_t i = 0; i < count; i++) {
 +            const RenderViewport &v = vps[i];
@@ -3770,6 +4101,7 @@ index 0000000..743fd6e
 +            s.height = uint32_t(std::max(r.bottom - std::max(r.top, 0), 0));
 +        }
 +        scissorCount = count;
++        depthFirst.walls.viewDirty = depthFirst.tests.viewDirty = true;
 +        if (Deko3DDiag(2)) {  // re:Blue (2026-11-12): diag experiment 2
 +            const DkScissor one = {0, 0, 1, 1};
 +            dkCmdBufSetScissors(cmd, 0, &one, 1);
@@ -3801,6 +4133,8 @@ index 0000000..743fd6e
 +        // Bound every time: an application can free a framebuffer and make another at the same address.
 +        const Deko3DFramebuffer *f = static_cast<const Deko3DFramebuffer *>(fb);
 +        framebuffer = f;
++        closeDepthFirst();
++        setTiled(nullptr);
 +        if (!f)
 +            return;
 +#if defined(PLUME_DEKO3D_GUARDS)
@@ -3815,6 +4149,26 @@ index 0000000..743fd6e
 +        flushBarriers();
 +        dkCmdBufBindRenderTargets(cmd, colors, f->colorCount, f->hasDepth ? &f->depth : nullptr);
 +        writeFramebufferSrgb(cmd, f->colorCount && f->srgb[0]);
++        setTiled(f);
++    }
++
++    // re:Blue (2026-12-31, Deko3DOptions::tiledCache): tiled caching on for the pass on f, or off (null). The tiles
++    // still held are drawn before it goes off, and before every barrier (emitBarrier): what comes after may read the
++    // targets, with the copy engine too. deko3d's own reports flush it.
++    void Deko3DCommandList::setTiled(const Deko3DFramebuffer *f) {
++        const uint32_t size = Deko3DGetOptions().tiledCache;
++        const bool on = size && f && f->colorCount && f->hasDepth && f->width >= 640 && f->height >= 360;
++        if (on == tiled)
++            return;
++        tiled = on;
++        if (on) {
++            dkCmdBufSetTileSize(cmd, size, size);
++            dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Enable);
++        }
++        else {
++            dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Flush);
++            dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Disable);
++        }
 +    }
 +
 +    void Deko3DCommandList::setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) {
@@ -3838,6 +4192,7 @@ index 0000000..743fd6e
 +                 color.b, color.a, rectsCount, rectsCount ? "" : " (whole target)");
 +        }
 +#endif
++        closeDepthFirst();
 +        // deko3d's clears go through scissor 0 (it enables the clear's scissor flag): a rectangle is a scissor.
 +        if (rectsCount == 0) {
 +            const DkScissor all = {0, 0, 16384, 16384};
@@ -3859,6 +4214,7 @@ index 0000000..743fd6e
 +    }
 +
 +    void Deko3DCommandList::clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *rects, uint32_t rectsCount) {
++        closeDepthFirst();
 +        if (rectsCount == 0) {
 +            const DkScissor all = {0, 0, 16384, 16384};
 +            dkCmdBufSetScissors(cmd, 0, &all, 1);
@@ -3954,6 +4310,8 @@ index 0000000..743fd6e
 +            flushBarriers();
 +            GetDeko3DStats().copyUpload.store(GetDeko3DStats().copyUpload.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
 +            dkCmdBufCopyBufferToImage(cmd, &src, &v, &rect, 0);
++            if (framebuffer && (t->desc.flags & (RenderTextureFlag::DEPTH_TARGET | RenderTextureFlag::RENDER_TARGET)))
++                closeDepthFirst();
 +            invalidateZcullAfterCopy(t);  // banjo-nx (2026-10-18): an upload into a depth target, the same as a copy
 +        }
 +        else if (dstLoc.type == RenderTextureCopyType::PLACED_FOOTPRINT && srcLoc.type == RenderTextureCopyType::SUBRESOURCE) {
@@ -3961,6 +4319,7 @@ index 0000000..743fd6e
 +            const Deko3DBuffer *b = static_cast<const Deko3DBuffer *>(dstLoc.buffer);
 +            if (!t || !t->valid || !b)
 +                return;
++            closeDepthFirst();
 +            const auto &fp = dstLoc.placedFootprint;
 +            const uint32_t bw = RenderFormatBlockWidth(t->desc.format);
 +            const uint32_t rowBytes = (fp.rowWidth + bw - 1) / bw * blockBytes(t->desc.format);
@@ -3987,6 +4346,7 @@ index 0000000..743fd6e
 +            const Deko3DTexture *st = static_cast<const Deko3DTexture *>(srcLoc.texture);
 +            if (!dt || !st || !dt->valid || !st->valid)
 +                return;
++            closeDepthFirst();
 +            DkImageView dv = subresourceView(dt, dstLoc.subresource.mipLevel, dstLoc.subresource.arrayIndex);
 +            DkImageView sv = subresourceView(st, srcLoc.subresource.mipLevel, srcLoc.subresource.arrayIndex);
 +            DkImageRect srect;
@@ -4032,6 +4392,7 @@ index 0000000..743fd6e
 +        const Deko3DTexture *st = static_cast<const Deko3DTexture *>(src);
 +        if (!dt || !st || !dt->valid || !st->valid)
 +            return;
++        closeDepthFirst();
 +        const uint32_t levels = std::min(std::max<uint32_t>(dt->desc.mipLevels, 1), std::max<uint32_t>(st->desc.mipLevels, 1));
 +        const uint32_t layers = std::max<uint32_t>(std::min(dt->desc.arraySize, st->desc.arraySize), 1);
 +        for (uint32_t m = 0; m < levels; m++) {
@@ -4053,6 +4414,7 @@ index 0000000..743fd6e
 +        const Deko3DTexture *st = static_cast<const Deko3DTexture *>(src);
 +        if (!dt || !st || !dt->valid || !st->valid)
 +            return;
++        closeDepthFirst();
 +        DkImageView dv = dt->defaultView();
 +        DkImageView sv = st->defaultView();
 +        flushBarriers();
@@ -4073,6 +4435,7 @@ index 0000000..743fd6e
 +            resolveTexture(dst, src);
 +            return;
 +        }
++        closeDepthFirst();
 +        // A region: the 2D engine's blit of the multisampled source (it averages the samples it covers).
 +        DkImageView dv = dt->defaultView();
 +        DkImageView sv = st->defaultView();
@@ -4226,6 +4589,438 @@ index 0000000..743fd6e
 +        return true;
 +    }
 +
++    // ---- depth first (re:Blue, 2026-12-31)
++    //
++    // The pass is cut before its first solid draw: what comes after is recorded into the next part of the list, and the
++    // depth of every solid draw from there on into a part between the two, with a command buffer, vertex constants and
++    // shared constants of its own. The GPU state is one for all parts, so the pass's next part begins by binding again
++    // what the depth part changes: the draw state of the pipeline at the cut, its shaders, the vertex and index
++    // buffers, the viewport and the vertex stage's uniform buffers.
++
++    static constexpr uint32_t DepthFirstMemorySize = 256u << 10;
++    static constexpr uint32_t MaxDepthFirstParts = 32;  // a list; each cut costs about a draw's worth of state
++
++    // A side part's command buffer calls back with itself: whose it is, is looked up in its list.
++    static void addDepthFirstMemoryCallback(void *user, DkCmdBuf cmd, size_t minimum) {
++        Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(user);
++        cl->addSideMemory(cmd == cl->depthFirst.tests.cmd ? cl->depthFirst.tests : cl->depthFirst.walls, minimum);
++    }
++
++    void Deko3DCommandList::addSideMemory(SidePart &d, size_t minimum) {
++        const uint32_t want = alignUp(uint32_t(std::max<size_t>(minimum, DepthFirstMemorySize)), DK_MEMBLOCK_ALIGNMENT);
++        while (d.memoryUsed < d.memory.size() && d.memory[d.memoryUsed].second < want)
++            d.memoryUsed++;
++        if (d.memoryUsed == d.memory.size()) {
++            DkMemBlock block = device->makeBlock(want, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "command memory");
++            d.memory.push_back({block, want});
++            GetDeko3DStats().commandBytes += want;
++        }
++        dkCmdBufAddMemory(d.cmd, d.memory[d.memoryUsed].first, 0, d.memory[d.memoryUsed].second);
++        d.memoryUsed++;
++    }
++
++    bool Deko3DCommandList::beginSide(SidePart &d, DkGpuAddr address) {
++        if (!d.cmd) {
++            DkCmdBufMaker m;
++            dkCmdBufMakerDefaults(&m, device->dk);
++            m.userData = this;
++            m.cbAddMem = addDepthFirstMemoryCallback;
++            d.cmd = dkCmdBufCreate(&m);
++            if (!d.cmd)
++                return false;
++            addSideMemory(d, 0);
++        }
++        d.address = address;
++        d.viewDirty = true;
++        d.pipeline = nullptr;
++        d.shader = nullptr;
++        std::fill(std::begin(d.groups), std::end(d.groups), 0);
++        d.vertexValid = 0;
++        d.index = 0;
++        d.restart = -1;
++        d.epoch = descriptorEpoch;  // the cut's caches are as the part before left them
++        return true;
++    }
++
++    // The state a side part starts with; only once something goes into it (an empty part is not submitted).
++    static void startSide(Deko3DCommandList::SidePart &d) {
++        DkColorWriteState none;
++        dkColorWriteStateDefaults(&none);
++        none.masks = 0;
++        dkCmdBufBindColorWriteState(d.cmd, &none);
++        dkCmdBufBindUniformBuffer(d.cmd, DkStage_Vertex, 0, d.address, sizeof(d.constants));
++        dkCmdBufBindUniformBuffer(d.cmd, DkStage_Vertex, SharedUboSlot, d.address + sizeof(d.constants), sizeof(d.shared));
++    }
++
++    static constexpr uint32_t SideConstantsSize = 8192;  // a side part's place in depthFirstBlock
++
++    bool Deko3DCommandList::openDepthFirst() {
++        DepthFirst &d = depthFirst;
++        if (d.opened >= MaxDepthFirstParts || tiled || !scissorCount || !viewportCount || !device->depthFirstAddr)
++            return false;
++        flushDescriptorInvalidate();
++        if (!beginSide(d.walls, device->depthFirstAddr) || !beginSide(d.tests, device->depthFirstAddr + SideConstantsSize))
++            return false;
++        const Deko3DGraphicsPipeline *p = graphicsPipeline;
++
++        flushBarriers();
++        parts.push_back(dkCmdBufFinishList(cmd));
++        d.part = parts.size();
++        parts.push_back(0);
++        parts.push_back(0);
++        d.open = true;
++        d.testsHere = 0;
++        ++d.opened;
++
++        // The next part, from here on: what the side parts leave changed.
++        dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, p->shaders, p->shaderCount);
++        dkCmdBufBindRasterizerState(cmd, &p->rasterizer);
++        dkCmdBufBindColorWriteState(cmd, &p->colorWrite);
++        dkCmdBufBindDepthStencilState(cmd, &p->depthStencil);
++        dkCmdBufSetDepthBias(cmd, p->depthBias, p->depthBiasClamp, p->slopeScaledDepthBias);
++        dkCmdBufBindVtxAttribState(cmd, p->attribs, p->attribCount);
++        dkCmdBufBindVtxBufferState(cmd, p->vtxBuffers, p->vtxBufferCount);
++        for (int s = 0; s < 3; s++)
++            boundShaders[s] = p->stageShaders[s];
++        for (uint32_t g : {0u, 3u, 5u, 7u, 8u})
++            boundGroups[g] = p->groupHash[g];
++        for (uint32_t s = 0; s < 16; s++)
++            if ((vertexBuffersValid >> s) & 1u)
++                dkCmdBufBindVtxBuffers(cmd, s, &vertexBuffers[s], 1);
++        dkCmdBufBindIdxBuffer(cmd, indexFormat, indexAddress);
++        boundIndexFormat = indexFormat;
++        restartEnabled = -1;
++        uboBoundStages[0] &= ~(1u << DkStage_Vertex);
++        uboBoundStages[SharedUboSlot] &= ~(1u << DkStage_Vertex);
++        emitViewports(cmd, viewportsSet, viewportCount);
++        restoreScissors();
++        GetDeko3DStats().depthFirstParts.fetch_add(1, std::memory_order_relaxed);
++        return true;
++    }
++
++    // Maxwell's conditional rendering (methods 0x1550-0x1558; as Mesa's nvc0_render_condition): draw while the report at
++    // 'address' and the one 16 bytes on differ. The address 0: draw always.
++    static void drawIfDifferent(DkCmdBuf cmd, DkGpuAddr address) {
++        if (!address) {
++            const uint32_t words[2] = {(1u << 29) | (1u << 16) | 0x556u, 1u};
++            dkCmdBufReplayCmds(cmd, words, 2);
++            return;
++        }
++        const uint32_t words[4] = {(1u << 29) | (3u << 16) | 0x554u, uint32_t(address >> 32), uint32_t(address), 4u};
++        dkCmdBufReplayCmds(cmd, words, 4);
++    }
++
++    void Deko3DCommandList::closeDepthFirst() {
++        DepthFirst &d = depthFirst;
++        if (!d.open)
++            return;
++        if (d.walls.pipeline)
++            parts[d.part] = dkCmdBufFinishList(d.walls.cmd);
++        if (d.testsHere) {
++            DkCmdBuf t = d.tests.cmd;
++            // The conditions are read by the GPU's front end: the counts have to be there first.
++            dkCmdBufBarrier(t, DkBarrier_Full, 0);
++            if (reportsProof + 2 <= ReportCount - ProofSplit) {
++                const DkGpuAddr proof = reportAddr + 16ull * (ProofSplit + reportsProof);
++                dkCmdBufReportCounter(t, DkCounter_SamplesPassed, proof);
++                drawIfDifferent(t, reportAddr + 16ull * d.lastTest);
++                dkCmdBufDrawIndexed(t, d.lastPrimitive, d.lastCount, 1, d.lastStart, d.lastBase, 0);
++                drawIfDifferent(t, 0);
++                dkCmdBufReportCounter(t, DkCounter_SamplesPassed, proof + 16);
++                reportsProof += 2;
++                proofTests.push_back(d.lastTest);
++            }
++            parts[d.part + 1] = dkCmdBufFinishList(t);
++        }
++        d.open = false;
++    }
++
++    // The registers of 'now' that differ from what the GPU's copy will hold, into it (in runs; pipelined: the draws
++    // before keep the old values). 'changed': the only ones that can differ, a bit each (null: any).
++    static void updateDepthFirst(DkCmdBuf cmd, DkGpuAddr address, uint32_t uboSize, uint8_t *held, uint32_t &valid,
++                                 const uint8_t *now, uint32_t from, uint32_t size, const uint64_t *changed) {
++        uint32_t start = 0, end = 0;
++        auto flush = [&] {
++            for (uint32_t at = start; at < end;) {
++                const uint32_t n = std::min(end - at, 1024u);  // as Deko3DPushUniform
++                dkCmdBufPushConstants(cmd, address, uboSize, at, n, held + at);
++                at += n;
++            }
++            end = 0;
++        };
++        auto take = [&](uint32_t r, const uint64_t (&a)[2]) {
++            memcpy(held + r, a, 16);
++            if (!end || r > end + 32) {
++                flush();
++                start = r;
++            }
++            end = r + 16;
++        };
++        uint64_t a[2], b[2];
++        uint32_t r = from;
++        if (changed) {
++            const uint32_t known = std::min(valid, size);
++            for (uint32_t w = 0; w * 1024 < known; w++) {
++                uint64_t bits = changed[w];
++                while (bits) {
++                    const uint32_t at = w * 1024 + uint32_t(__builtin_ctzll(bits)) * 16;
++                    bits &= bits - 1;
++                    if (at >= known)
++                        break;
++                    memcpy(a, now + at, 16);
++                    take(at, a);
++                }
++            }
++            r = known;  // the rest was never sent
++        }
++        for (; r < size; r += 16) {
++            memcpy(a, now + (r - from), 16);
++            memcpy(b, held + r, 16);
++            if (r < valid && a[0] == b[0] && a[1] == b[1])
++                continue;
++            take(r, a);
++        }
++        flush();
++        valid = std::max(valid, size);
++    }
++
++    // One draw into a side part, with the state the pass's list has now. 'test': tried only, writing no depth, and a
++    // little nearer (its shader is compiled apart, so its last bits may differ).
++    void Deko3DCommandList::sideDraw(SidePart &d, bool test, const DkShader *vertexShader, const void *constants,
++                                     uint32_t constantsSize, const void *shared, uint32_t sharedFrom, uint32_t sharedSize,
++                                     uint32_t indexCount, uint32_t startIndex, int32_t baseVertex,
++                                     const uint64_t *changed) {
++        const Deko3DGraphicsPipeline *p = graphicsPipeline;
++        DkCmdBuf cmd = d.cmd;
++        const uint64_t epoch = currentEpoch();
++        if (epoch != d.epoch) {
++            dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader);
++            d.epoch = epoch;
++        }
++        if (d.viewDirty) {
++            emitViewports(cmd, viewportsSet, viewportCount);
++            dkCmdBufSetScissors(cmd, 0, scissors, scissorCount);
++            d.viewDirty = false;
++        }
++        if (d.shader != vertexShader) {
++            dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, &vertexShader, 1);
++            d.shader = vertexShader;
++        }
++        if (p != d.pipeline) {
++            const bool first = d.pipeline == nullptr;
++            d.pipeline = p;
++            auto changed = [&](uint32_t g) {
++                const bool differs = d.groups[g] != p->groupHash[g];
++                d.groups[g] = p->groupHash[g];
++                return differs;
++            };
++            if (changed(0)) {
++                DkRasterizerState r = p->rasterizer;
++                if (test)
++                    r.depthBiasEnableMask = DkPolygonFlag_All;
++                dkCmdBufBindRasterizerState(cmd, &r);
++            }
++            if (changed(5)) {
++                DkDepthStencilState z = p->depthStencil;
++                if (test)
++                    z.depthWriteEnable = 0;
++                dkCmdBufBindDepthStencilState(cmd, &z);
++            }
++            if (test) {
++                if (first)
++                    dkCmdBufSetDepthBias(cmd, -8.0f, 0.0f, -1.0f);
++            }
++            else if (changed(7)) {
++                dkCmdBufSetDepthBias(cmd, p->depthBias, p->depthBiasClamp, p->slopeScaledDepthBias);
++            }
++            if (changed(8)) {
++                dkCmdBufBindVtxAttribState(cmd, p->attribs, p->attribCount);
++                dkCmdBufBindVtxBufferState(cmd, p->vtxBuffers, p->vtxBufferCount);
++            }
++        }
++        for (uint32_t s = 0; s < std::min<uint32_t>(p->vtxBufferCount, 16); s++) {
++            const DkBufExtents &e = vertexBuffers[s];
++            if (!((vertexBuffersValid >> s) & 1u) ||
++                (((d.vertexValid >> s) & 1u) && d.vertex[s].addr == e.addr && d.vertex[s].size == e.size))
++                continue;
++            dkCmdBufBindVtxBuffers(cmd, s, &e, 1);
++            d.vertex[s] = e;
++            d.vertexValid |= 1u << s;
++        }
++        if (d.index != indexAddress || d.indexFormat != indexFormat) {
++            dkCmdBufBindIdxBuffer(cmd, indexFormat, indexAddress);
++            d.index = indexAddress;
++            d.indexFormat = indexFormat;
++        }
++        // As drawIndexedInstanced.
++        const int restart = (p->primitive == DkPrimitive_TriangleStrip || p->primitive == DkPrimitive_LineStrip) ? 1 : 0;
++        const uint32_t restartIndex = indexFormat == DkIdxFormat_Uint32 ? 0xFFFFFFFFu
++                                      : indexFormat == DkIdxFormat_Uint8 ? 0xFFu : 0xFFFFu;
++        if (restart != d.restart || (restart && restartIndex != d.restartIndex)) {
++            dkCmdBufSetPrimitiveRestart(cmd, restart != 0, restartIndex);
++            d.restart = restart;
++            d.restartIndex = restartIndex;
++        }
++        updateDepthFirst(cmd, d.address, sizeof(d.constants), d.constants, d.constantsValid,
++                         static_cast<const uint8_t *>(constants), 0, alignUp(constantsSize, 16), changed);
++        updateDepthFirst(cmd, d.address + sizeof(d.constants), sizeof(d.shared), d.shared, d.sharedValid,
++                         static_cast<const uint8_t *>(shared), sharedFrom, alignUp(sharedFrom + sharedSize, 16),
++                         nullptr);
++        dkCmdBufDrawIndexed(cmd, p->primitive, indexCount, 1, startIndex, baseVertex, 0);
++    }
++
++    // What both kinds of side draw ask of the pipeline and its constants.
++    static bool sideDrawPossible(const Deko3DCommandList *cl, const Deko3DGraphicsPipeline *p, uint32_t constantsSize,
++                                 uint32_t sharedFrom, uint32_t sharedSize) {
++        using SidePart = Deko3DCommandList::SidePart;
++        if (!p || !p->valid || !p->stageShaders[0] || p->stageShaders[1] || !cl->indexAddress || !cl->framebuffer)
++            return false;
++        const DkDepthStencilState &z = p->depthStencil;
++        // The vertex shader may read nothing but the two uniform buffers and its vertices.
++        return !(p->uboMask[0] & ~((1u << 0) | (1u << SharedUboSlot))) && !p->ssboMask[0] && p->texBindings[0].empty() &&
++               !p->txqMask[0] && !p->dynamicDepthBias && !Deko3DDiag(~0u) && !(sharedFrom & 15) &&
++               alignUp(constantsSize, 16) <= sizeof(SidePart::constants) &&
++               alignUp(sharedFrom + sharedSize, 16) <= sizeof(SidePart::shared) && z.depthTestEnable && !z.stencilTestEnable;
++    }
++
++    bool Deko3DDrawDepthFirst(RenderCommandList *commandList, const void *constants, uint32_t constantsSize,
++                              const void *shared, uint32_t sharedFrom, uint32_t sharedSize, uint32_t indexCount,
++                              uint32_t startIndex, int32_t baseVertex, const uint64_t *changed) {
++        Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
++        const Deko3DGraphicsPipeline *p = cl ? cl->graphicsPipeline : nullptr;
++        if (!cl || !sideDrawPossible(cl, p, constantsSize, sharedFrom, sharedSize) || !p->depthStencil.depthWriteEnable ||
++            p->depthStencil.depthCompareOp != DkCompareOp_Lequal || !channelsWritten(p))
++            return false;
++        Deko3DCommandList::DepthFirst &d = cl->depthFirst;
++        // The multisample state stays the pass's own, and all of a part write the same channels.
++        if (d.open && (d.walls.groups[1] != p->groupHash[1] || d.channels != channelsWritten(p)))
++            cl->closeDepthFirst();
++        if (!d.open && !cl->openDepthFirst())
++            return false;
++        d.channels = channelsWritten(p);
++        if (!d.walls.pipeline)
++            startSide(d.walls);
++        d.walls.groups[1] = d.tests.groups[1] = p->groupHash[1];
++        cl->sideDraw(d.walls, false, p->stageShaders[0], constants, constantsSize, shared, sharedFrom, sharedSize, indexCount,
++                     startIndex, baseVertex, changed);
++        cl->nextReplaces = true;
++        Deko3DStats &st = GetDeko3DStats();
++        st.depthFirstDraws.store(st.depthFirstDraws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++        st.depthFirstVertices.store(st.depthFirstVertices.load(std::memory_order_relaxed) + indexCount, std::memory_order_relaxed);
++        return true;
++    }
++
++    static bool haveReports(Deko3DCommandList *cl) {
++        if (!cl->reportBlock) {
++            cl->reportBlock = cl->device->makeBlock(alignUp(Deko3DCommandList::ReportCount * 16, DK_MEMBLOCK_ALIGNMENT),
++                                                    DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "draw tests");
++            if (cl->reportBlock)
++                cl->reportAddr = dkMemBlockGetGpuAddr(cl->reportBlock);
++        }
++        return cl->reportBlock != nullptr;
++    }
++
++    int Deko3DTestDraw(RenderCommandList *commandList, const void *constants, uint32_t constantsSize, const void *shared,
++                       uint32_t sharedFrom, uint32_t sharedSize, uint32_t indexCount, uint32_t startIndex, int32_t baseVertex,
++                       bool conditional, const uint64_t *changed) {
++        Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
++        const Deko3DGraphicsPipeline *p = cl ? cl->graphicsPipeline : nullptr;
++        const DkShader *shader = p ? p->testShader.load(std::memory_order_acquire) : nullptr;
++        if (!shader || !sideDrawPossible(cl, p, constantsSize, sharedFrom, sharedSize) ||
++            (p->depthStencil.depthCompareOp != DkCompareOp_Lequal && p->depthStencil.depthCompareOp != DkCompareOp_Less) ||
++            p->rasterizer.depthBiasEnableMask || p->depthBias != 0.0f || p->slopeScaledDepthBias != 0.0f || !haveReports(cl))
++            return -1;
++        Deko3DCommandList::DepthFirst &d = cl->depthFirst;
++        // This very draw may end the part (beforeDraw): then its test has to be in the next one.
++        if (d.open && (d.tests.groups[1] != p->groupHash[1] || seesDepthFirst(p, cl->nextReplaces, d.channels)))
++            cl->closeDepthFirst();
++        if (seesDepthFirst(p, cl->nextReplaces, channelsWritten(p)))
++            return -1;
++        if (cl->reportsTested + 2 > Deko3DCommandList::ReportSplit)
++            return -1;
++        if (!d.open) {
++            if (!cl->openDepthFirst())
++                return -1;
++            d.channels = channelsWritten(p);
++        }
++        if (!d.testsHere) {
++            startSide(d.tests);
++            dkCmdBufReportCounter(d.tests.cmd, DkCounter_SamplesPassed, cl->reportAddr + 16ull * cl->reportsTested++);
++        }
++        d.walls.groups[1] = d.tests.groups[1] = p->groupHash[1];
++        cl->sideDraw(d.tests, true, shader, constants, constantsSize, shared, sharedFrom, sharedSize, indexCount, startIndex,
++                     baseVertex, changed);
++        const uint32_t test = cl->reportsTested - 1;
++        dkCmdBufReportCounter(d.tests.cmd, DkCounter_SamplesPassed, cl->reportAddr + 16ull * cl->reportsTested++);
++        ++d.testsHere;
++        d.lastTest = test;
++        d.lastPrimitive = p->primitive;
++        d.lastCount = indexCount;
++        d.lastStart = startIndex;
++        d.lastBase = baseVertex;
++        if (conditional)
++            cl->nextCondition = int(test);
++        Deko3DStats &st = GetDeko3DStats();
++        st.testDraws.store(st.testDraws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++        st.testVertices.store(st.testVertices.load(std::memory_order_relaxed) + indexCount, std::memory_order_relaxed);
++        return int(test);
++    }
++
++    int Deko3DMeasureDraw(RenderCommandList *commandList) {
++        Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
++        if (!cl || cl->reportsMeasured + 2 > Deko3DCommandList::ProofSplit - Deko3DCommandList::ReportSplit || !haveReports(cl))
++            return -1;
++        cl->nextMeasure = int(cl->reportsMeasured);
++        cl->reportsMeasured += 2;
++        return cl->nextMeasure;
++    }
++
++    static uint64_t reportsBetween(const Deko3DCommandList *cl, uint32_t before) {
++        const volatile uint64_t *r = static_cast<const volatile uint64_t *>(dkMemBlockGetCpuAddr(cl->reportBlock));
++        return r[(before + 1) * 2] - r[before * 2];
++    }
++
++    uint64_t Deko3DTestResult(const RenderCommandList *commandList, int test) {
++        const Deko3DCommandList *cl = static_cast<const Deko3DCommandList *>(commandList);
++        return cl && cl->reportBlock && test >= 0 && uint32_t(test) + 1 < cl->reportsTested ? reportsBetween(cl, uint32_t(test)) : ~0ull;
++    }
++
++    uint64_t Deko3DMeasureResult(const RenderCommandList *commandList, int measurement) {
++        const Deko3DCommandList *cl = static_cast<const Deko3DCommandList *>(commandList);
++        return cl && cl->reportBlock && measurement >= 0 && uint32_t(measurement) + 1 < cl->reportsMeasured
++                   ? reportsBetween(cl, Deko3DCommandList::ReportSplit + uint32_t(measurement)) : ~0ull;
++    }
++
++    void Deko3DConditionProof(const RenderCommandList *commandList, uint32_t &good, uint32_t &bad) {
++        const Deko3DCommandList *cl = static_cast<const Deko3DCommandList *>(commandList);
++        good = bad = 0;
++        for (size_t i = 0; cl && cl->reportBlock && i < cl->proofTests.size(); i++) {
++            if (reportsBetween(cl, cl->proofTests[i]) == 0)
++                continue;
++            ++(reportsBetween(cl, Deko3DCommandList::ProofSplit + uint32_t(i) * 2) != 0 ? good : bad);
++        }
++    }
++
++    void Deko3DNextDrawReplaces(RenderCommandList *commandList) {
++        if (commandList)
++            static_cast<Deko3DCommandList *>(commandList)->nextReplaces = true;
++    }
++
++    void Deko3DEndDepthFirst(RenderCommandList *commandList) {
++        if (commandList)
++            static_cast<Deko3DCommandList *>(commandList)->closeDepthFirst();
++    }
++
++    void Deko3DMarkFixedBuffer(RenderBuffer *buffer) {
++        static std::atomic<uint64_t> next{1};
++        if (Deko3DBuffer *b = static_cast<Deko3DBuffer *>(buffer))
++            b->fixedSerial = next.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    uint64_t Deko3DFixedBufferSerial(const RenderBuffer *buffer) {
++        return buffer ? static_cast<const Deko3DBuffer *>(buffer)->fixedSerial : 0;
++    }
++
 +    bool Deko3DSetBlendConstant(RenderCommandList *commandList, const float rgba[4]) {
 +        if (!commandList)
 +            return false;
@@ -4307,7 +5102,12 @@ index 0000000..743fd6e
 +        // operations in deko3d).
 +        for (uint32_t i = 0; i < count; i++) {
 +            const Deko3DCommandList *cl = static_cast<const Deko3DCommandList *>(commandLists[i]);
-+            if (cl && cl->list)
++            if (cl && !cl->parts.empty()) {
++                for (DkCmdList part : cl->parts)
++                    if (part)
++                        dkQueueSubmitCommands(device->queue, part);
++            }
++            else if (cl && cl->list)
 +                dkQueueSubmitCommands(device->queue, cl->list);
 +        }
 +        if (signalFence) {

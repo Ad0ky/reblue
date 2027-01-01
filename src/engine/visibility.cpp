@@ -51,6 +51,7 @@
 #include <mutex>
 #include <iterator>
 #include "core/logging.h"
+#include "core/live_ptr.h"
 #include "core/memory_helpers.h"
 #include "engine/state_layout.h"
 #include "gpu/occlusion_proxy.h"
@@ -110,8 +111,8 @@ void Read(const be_f32 *p, float *out, int n) {
 }
 
 bool SameWords(u32 a, u32 b, int n) {
-  auto *pa = bd::mem::try_at<be_u32>(a);
-  auto *pb = bd::mem::try_at<be_u32>(b);
+  auto *pa = bd::mem::live_at<be_u32>(a);
+  auto *pb = bd::mem::live_at<be_u32>(b);
   if (!pa || !pb)
     return false;
   for (int i = 0; i < n; ++i)
@@ -130,10 +131,10 @@ bool InShadowPass() {
 
 // A node's bounding sphere in the world, as bdSceneNodeCullTraverse moves it.
 bool NodeSphere(const PPCContext &ctx, float center[3], float &radius) {
-  const auto *m = bd::mem::try_at<be_f32>(ctx.r5.u32);
-  const auto *c = bd::mem::try_at<be_f32>(ctx.r3.u32 + 20);
-  const auto *r = bd::mem::try_at<be_f32>(ctx.r3.u32 + 32);
-  const auto *scale = bd::mem::try_at<be_f32>(ctx.r6.u32 + 44);
+  const auto *m = bd::mem::live_at<be_f32>(ctx.r5.u32);
+  const auto *c = bd::mem::live_at<be_f32>(ctx.r3.u32 + 20);
+  const auto *r = bd::mem::live_at<be_f32>(ctx.r3.u32 + 32);
+  const auto *scale = bd::mem::live_at<be_f32>(ctx.r6.u32 + 44);
   if (!m || !c || !r || !scale)
     return false;
   const float cx = c[0], cy = c[1], cz = c[2];
@@ -214,6 +215,10 @@ struct ShadowCull {
   u32 failsSinceFound = 0;
   bool sawWrite = false;   // the camera's view set a matrix, none agreed yet
   float firstWrite[16] = {};
+  // The scene camera's place and direction in the last frame that had a hull
+  // built, and what it moved since (see BuildHull).
+  float lastEye[3] = {}, lastDir[3] = {};
+  u32 lastPoseFrame = ~0u - 8;
   float hullMargin = 0.0f;
   float lightScale = 1.0f; // world length to light-plane length, at most
   float light[16] = {};
@@ -258,8 +263,8 @@ constexpr u32 kMaxAge = 8;
 constexpr u32 kZerosNeeded = 2;
 
 bool ViewPose(u32 view, float eye[3], float dir[3]) {
-  const auto *e = bd::mem::try_at<be_f32>(view + kViewEye);
-  const auto *t = bd::mem::try_at<be_f32>(view + kViewTarget);
+  const auto *e = bd::mem::live_at<be_f32>(view + kViewEye);
+  const auto *t = bd::mem::live_at<be_f32>(view + kViewTarget);
   if (!e || !t)
     return false;
   float len = 0.0f;
@@ -712,9 +717,45 @@ void BuildHull(ShadowCull &sh) {
       m[4 * r + col] = sh.prediction[4 * col + r];
   if (!Invert4(m, inv))
     return;
+  // The main pass can use a slightly different matrix than the one predicted
+  // here (the game moves the camera between the two passes: 9215cd7's run,
+  // differences of up to 0.4 % of the matrix in 237 frames, found only after
+  // the shadow map was drawn). That is part of one frame's camera movement, so
+  // the room for it follows the movement since the last frame: twice the
+  // distance the eye went, and a view volume a tenth wider and taller for the
+  // turn (more than 2 degrees at the top and bottom, more at the sides). A cut
+  // or a faster turn, and this frame culls nothing. (Until 2026-12-30 the room
+  // was 5 % of the outline's size: with the far plane past the town, more than
+  // the town, so nothing was culled.)
+  float eye[3], dir[3];
+  if (!(std::fabs(inv[11]) > 1e-12))
+    return;
+  for (int i = 0; i < 3; ++i) // the point with clip x = y = w = 0
+    eye[i] = float(inv[8 + i] / inv[11]);
+  const double dirLength =
+      std::sqrt(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]);
+  if (!(dirLength > 1e-12))
+    return;
+  for (int i = 0; i < 3; ++i) // w grows along the view direction
+    dir[i] = float(m[4 * i + 3] / dirLength);
+  // The shadow map may be drawn every 2nd to 4th frame only.
+  const bool follows = g.frame - sh.lastPoseFrame - 1u < 4u;
+  float moved2 = 0.0f, turn = 0.0f;
+  for (int i = 0; i < 3; ++i) {
+    const float d = eye[i] - sh.lastEye[i];
+    moved2 += d * d;
+    turn += dir[i] * sh.lastDir[i];
+  }
+  std::copy(eye, eye + 3, sh.lastEye);
+  std::copy(dir, dir + 3, sh.lastDir);
+  sh.lastPoseFrame = g.frame;
+  constexpr float kCosTurn = 0.99966f; // 1.5 degrees
+  if (!follows || !(turn > kCosTurn) || !std::isfinite(moved2))
+    return;
+  constexpr double kWider = 1.1;
   float pts[8][2];
   for (int i = 0; i < 8; ++i) {
-    const double clip[4] = {i & 1 ? 1.0 : -1.0, i & 2 ? 1.0 : -1.0,
+    const double clip[4] = {i & 1 ? kWider : -kWider, i & 2 ? kWider : -kWider,
                             i & 4 ? 1.0 : 0.0, 1.0};
     double p[4];
     for (int col = 0; col < 4; ++col)
@@ -769,19 +810,7 @@ void BuildHull(ShadowCull &sh) {
   }
   sh.hullCount = k - 1;
   sh.hullReady = sh.hullCount >= 3;
-  // The main pass can use a slightly different matrix than the one predicted
-  // here (the game moves the camera between the two passes: 9215cd7's run,
-  // differences of up to 0.4 % of the matrix in 237 frames, found only after
-  // the shadow map was drawn): every caster gets 5 % of the outline's size
-  // more room.
-  sh.hullMargin = 0.0f;
-  for (int i = 0; i < sh.hullCount; ++i)
-    for (int j = i + 1; j < sh.hullCount; ++j) {
-      const float dx = sh.hull[i][0] - sh.hull[j][0];
-      const float dy = sh.hull[i][1] - sh.hull[j][1];
-      sh.hullMargin = std::max(sh.hullMargin, std::sqrt(dx * dx + dy * dy));
-    }
-  sh.hullMargin *= 0.05f;
+  sh.hullMargin = 2.0f * std::sqrt(moved2) * sh.lightScale;
   if (!std::isfinite(sh.hullMargin))
     sh.hullReady = false;
 }
@@ -843,7 +872,7 @@ bool Active() { return Cfg().any; }
 void NoteViewProj(u32 rows) {
   if (!Cfg().any || !g.view)
     return;
-  const auto *p = bd::mem::try_at<be_f32>(rows);
+  const auto *p = bd::mem::live_at<be_f32>(rows);
   if (!p)
     return;
   // A shadow pass sets the light's matrix through the same registers.
@@ -871,6 +900,7 @@ void SetRenderView(u32 view_object) {
 }
 
 void RenderFrameEnd() {
+  bd::mem::LivePagesNextFrame();
   if (!Cfg().any)
     return;
   if (Cfg().shadow > 0)

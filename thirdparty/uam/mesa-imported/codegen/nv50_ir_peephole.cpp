@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include "codegen/nv50_ir_target.h"
 #include "codegen/nv50_ir_build_util.h"
+#include "codegen/nv50_ir_order.h"
 
 extern "C" {
 #include "util/u_math.h"
@@ -5112,6 +5113,11 @@ Program::optimizePostRA(int level)
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
    RUN_PASS(2, PostRADualIssue, run);
+#ifdef REBLUE_ORDER_CHECK
+   orderCheckBefore(this);
+#endif
+   if (level >= 2 && (banjoFlags & 65536) && getTarget()->getChipset() >= NVISA_GM107_CHIPSET)
+      orderInstructions(this);  // re:Blue (2026-12-31), nv50_ir_order.cpp
 
    return true;
 }

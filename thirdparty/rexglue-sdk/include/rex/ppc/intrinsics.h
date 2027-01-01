@@ -155,6 +155,30 @@ inline simde__m128 simde_mm_cvtepu32_ps_(simde__m128i src1) {
   return simde_mm_blendv_ps(xmm2, simde_mm_castsi128_ps(xmm0), simde_mm_castsi128_ps(src1));
 }
 
+// vmaddfp: a * b + c. The Xenon rounds once; so does the AArch64 form. Said
+// here rather than left to the compiler's contraction, which also fuses a
+// separate multiply into the add it feeds (-ffp-contract=off keeps those apart).
+inline simde__m128 simde_mm_vmaddfp(simde__m128 a, simde__m128 b, simde__m128 c) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return simde__m128_from_neon_f32(vfmaq_f32(simde__m128_to_neon_f32(c), simde__m128_to_neon_f32(a),
+                                             simde__m128_to_neon_f32(b)));
+#else
+  return simde_mm_add_ps(simde_mm_mul_ps(a, b), c);
+#endif
+}
+
+// vnmsubfp: -(a * b - c), rounded once on AArch64 (see simde_mm_vmaddfp).
+inline simde__m128 simde_mm_vnmsubfp(simde__m128 a, simde__m128 b, simde__m128 c) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  return simde__m128_from_neon_f32(vnegq_f32(
+      vfmaq_f32(vnegq_f32(simde__m128_to_neon_f32(c)), simde__m128_to_neon_f32(a),
+                simde__m128_to_neon_f32(b))));
+#else
+  return simde_mm_xor_ps(simde_mm_sub_ps(simde_mm_mul_ps(a, b), c),
+                         simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))));
+#endif
+}
+
 // Permute bytes from two vectors based on control vector
 inline simde__m128i simde_mm_perm_epi8_(simde__m128i a, simde__m128i b, simde__m128i c) {
   simde__m128i d = simde_mm_set1_epi8(0xF);

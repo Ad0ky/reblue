@@ -22,6 +22,7 @@
 
 #include <plume_render_interface.h>
 
+#include "gpu/state_mutex.h"
 #include "gpu/deferred_destroy.h"
 #include "gpu/pipeline/pipeline_state.h"
 #include "gpu/resources.h"
@@ -142,7 +143,12 @@ public:
   static u32 QuadlistMaxQuads();
 
   static bool BindDrawFramebuffer();
-  static bool BindDrawFramebufferLocked(bool color_clear_follows = false);
+  // color_clear_follows: the whole colour target is cleared next;
+  // color_overwritten: the draw this is for writes every pixel of it;
+  // depth_overwritten: depth and stencil are cleared whole next.
+  static bool BindDrawFramebufferLocked(bool color_clear_follows = false,
+                                        bool color_overwritten = false,
+                                        bool depth_overwritten = false);
 
   static plume::RenderDevice *HostDevice();
 
@@ -446,8 +452,9 @@ struct VideoState {
   // setPipeline when pipelineState is clean. Reset in BeginCommandList (list
   // begin drops the bound pipeline).
   plume::RenderPipeline *current_pso = nullptr;
+  u64 current_switches = 0; // FoldedSwitches of the draw it was bound for
 
-  std::mutex mutex;
+  StateMutex mutex;
   bool ready = false;
 
   // Deliberately not 'ready': clearing that would switch Present over to the

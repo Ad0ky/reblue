@@ -122,7 +122,10 @@ void TransitionTargetsToWrite(VideoState &s, GuestTexture *rt, GuestTexture *ds,
                            barrier_count);
 }
 
-void SeedFreshColorTarget(VideoState &s, GuestTexture *rt, bool full_screen) {
+// overwritten: the draw this is for writes every pixel, so the picture before is
+// not copied in.
+void SeedFreshColorTarget(VideoState &s, GuestTexture *rt, bool full_screen,
+                          bool overwritten = false) {
   GuestTexture *seed_src = nullptr;
   const char *starved = nullptr;
   if (full_screen) {
@@ -144,6 +147,18 @@ void SeedFreshColorTarget(VideoState &s, GuestTexture *rt, bool full_screen) {
       seed_src->sourceSurface->texture) {
     seed_src = seed_src->sourceSurface;
   }
+  if (overwritten) {
+    // Only what the copy did to its source: it holds a picture from now on.
+    if (seed_src && seed_src->layout == plume::RenderTextureLayout::UNKNOWN) {
+      const plume::RenderTextureBarrier read(
+          seed_src->texture, plume::RenderTextureLayout::SHADER_READ);
+      s.command_list->barriers(plume::RenderBarrierStage::GRAPHICS, &read, 1);
+      seed_src->layout = plume::RenderTextureLayout::SHADER_READ;
+    }
+    g_target_copies.seedsSkipped += seed_src != nullptr;
+    s.command_list->discardTexture(rt->texture);
+    return;
+  }
   // Dynamic resolution: right after a render size change the chain head can
   // be a target of the old render size (the old-size picture in the top-left
   // corner for one frame at each change, video of 2026-11-17): that frame is
@@ -160,6 +175,10 @@ void SeedFreshColorTarget(VideoState &s, GuestTexture *rt, bool full_screen) {
             rt->width, rt->height);
   if (seed_src &&
       CopySurfaceToTextureLocked(s, seed_src, rt, "CompositeChainSeed")) {
+    ++g_target_copies.seeds;
+    const u32 why = u32(g_seed_reason);
+    ++g_target_copies.reasons[why];
+    g_target_copies.last[why] = g_seed_draw;
     if (rt->layout != plume::RenderTextureLayout::COLOR_WRITE) {
       plume::RenderTextureBarrier b(rt->texture,
                                     plume::RenderTextureLayout::COLOR_WRITE);
@@ -187,7 +206,9 @@ bool Video::BindDrawFramebuffer() {
   return BindDrawFramebufferLocked();
 }
 
-bool Video::BindDrawFramebufferLocked(bool color_clear_follows) {
+bool Video::BindDrawFramebufferLocked(bool color_clear_follows,
+                                      bool color_overwritten,
+                                      bool depth_overwritten) {
   auto &s = state();
   if (!s.ready || !s.command_list_open)
     return false;
@@ -199,6 +220,27 @@ bool Video::BindDrawFramebufferLocked(bool color_clear_follows) {
   for (GuestTexture *t : {rt, ds}) {
     if (!t)
       continue;
+    const bool overwritten =
+        SkipTargetCopies() && (t == rt ? color_clear_follows || color_overwritten
+                                       : depth_overwritten);
+    // A full-screen colour target that starts from the chain's head
+    // (SeedFreshColorTarget) needs nothing else either.
+    const GuestTexture *head = s.fullscreen_chain_head;
+    const bool seeded =
+        SkipTargetCopies() && t == rt &&
+        t->layout == plume::RenderTextureLayout::UNKNOWN && head && head != t &&
+        head->texture && FullscreenChainClassLocked(s, head) &&
+        FullscreenChainClassLocked(s, t);
+    if (overwritten || (seeded && t->sourceSurface)) {
+      if (t->sourceSurface && t->sourceSurface != t) {
+        DetachSourceSurfaceLocked(s, t);
+        ++g_target_copies.inSkipped;
+      }
+      // Not a fresh target, as it was none before (then it had no picture to
+      // hand over).
+      if (overwritten && HandOverSurfaceLocked(s, t))
+        t->layout = plume::RenderTextureLayout::SHADER_READ;
+    }
     MaterializeInboundLocked(s, t);
     MaterializeOutboundLocked(s, t);
   }
@@ -230,6 +272,8 @@ bool Video::BindDrawFramebufferLocked(bool color_clear_follows) {
       rt && rt->sampleCount != plume::RenderSampleCount::COUNT_1;
   if (discard_rt && (msaa_rt || color_clear_follows)) {
     s.command_list->discardTexture(rt->texture);
+  } else if (discard_rt && color_overwritten && SkipTargetCopies()) {
+    SeedFreshColorTarget(s, rt, full_screen, true);
   } else if (discard_rt) {
     SeedFreshColorTarget(s, rt, full_screen);
   }

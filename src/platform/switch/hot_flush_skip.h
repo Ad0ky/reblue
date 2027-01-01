@@ -48,6 +48,9 @@ static inline void See(Acc &a, simde__m128 x) {
 }
 static inline bool Ok(Acc a) { return vminvq_u32(a) >= 0x01000000u; }
 static inline simde__m128 Opaque(simde__m128 v) {
+#if REX_FPCR_ONE_MODE
+  return v; // no FPCR write to keep the operation behind
+#endif
   float32x4_t f = simde__m128_to_neon_f32(v);
   __asm__ __volatile__("" : "+w"(f));
   return simde__m128_from_neon_f32(f);

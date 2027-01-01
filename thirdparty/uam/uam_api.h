@@ -16,6 +16,7 @@ enum class Stage { Vertex, TessCtrl, TessEval, Geometry, Fragment, Compute };
 struct Result {
     bool ok = false;
     std::vector<uint8_t> dksh;  // a whole .dksh file (header, program header, code, constants); empty on failure
+    bool interrupted = false;   // interrupt(): nothing was made, compile it again
     std::string log;            // everything uam reported for this shader (errors, warnings); may be set when ok
 };
 
@@ -31,9 +32,14 @@ void shutdown();
 // log; it never exits the process.
 Result compile(Stage stage, const char* glsl);
 
+// re:Blue (2026-12-31): from any thread: while on, a compile gives up at the next chance (Result::interrupted, not ok)
+// instead of trying further orders of a heavy shader (patch 10: up to eight, most of its time).
+void interrupt(bool on);
+
 // banjo-nx (2026-10-18): banjo-nx's codegen passes (nv50_ir_peephole.cpp): 1 PRMT byte moves, 2 the storage buffer
 // offset fold, 4 the shift distribution, 8 the fragment input interpolation cache, 16 choose per fragment shader
-// whether 8 pays (default all). Before compiling; the DKSH cache must be one made with the same.
+// whether 8 pays (default all). re:Blue: 65536 the instruction order, 131072 the barrier plan (PATCHES.md 9),
+// 262144 fewer registers in heavy shaders, compiled several times (PATCHES.md 10). Before compiling; the DKSH cache must be one made with the same.
 void setBanjoFlags(unsigned flags);
 
 }  // namespace uam

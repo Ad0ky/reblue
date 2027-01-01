@@ -21,6 +21,9 @@
 
 #include <plume_render_interface.h>
 #include <plume_render_interface_builders.h>
+#if defined(PLUME_DEKO3D)
+#include <plume_deko3d.h>
+#endif
 
 #include "gpu/lookup_cache.h"
 
@@ -129,6 +132,11 @@ CreatePhysicalPlumeBuffer(plume::RenderDevice *device, u32 base_va, u32 size,
   }
   bd::gpu::ByteSwapElements(mapped, src8, size, element_size);
   plume_buffer->unmap();
+#if defined(PLUME_DEKO3D)
+  // Written once, here (depth_first.h).
+  if (bd::gpu::UsingDeko3D())
+    plume::Deko3DMarkFixedBuffer(plume_buffer.get());
+#endif
   return plume_buffer;
 }
 
@@ -172,6 +180,7 @@ bd::gpu::GuestBuffer *RegisterPhysicalBufferOnce(u32 base_va, u32 size,
     cached->type = rtype;
     cached->guestMirrorVa = base_va;
     cached->format = plume::RenderFormat::UNKNOWN; // caller re-pins IB format
+    g_physicalBufferStructsCache.Touch(); // FindVertexBinding's copies
     return cached;
   }
 
@@ -280,6 +289,12 @@ bd::gpu::GuestBuffer *GetOrCreateBlockMeshLocked(PhysicalBlock &a, u32 base_va,
                a.size >> 10);
       return nullptr;
     }
+#if defined(PLUME_DEKO3D)
+    // Each mesh's part is written once, before a draw can have it
+    // (depth_first.h).
+    if (bd::gpu::UsingDeko3D())
+      plume::Deko3DMarkFixedBuffer(a.buffer.get());
+#endif
     g_physUploadBytes += a.size;
     ++g_physLiveCount;
     NotePhysicalGrowth();
@@ -446,6 +461,31 @@ bd::gpu::GuestBuffer *FindPhysicalBufferByStruct(u32 struct_va) {
   buf = (it != g_physicalBufferStructs.end()) ? it->second : nullptr;
   g_physicalBufferStructsCache.Set(struct_va, buf != nullptr, buf);
   return buf;
+}
+
+const VertexBinding *FindVertexBinding(u32 struct_va) {
+  // Per thread, made by its first lookup (lookup_cache.h).
+  static thread_local VertexBinding *t_bindings = nullptr;
+  if (!struct_va)
+    return nullptr;
+  if (!t_bindings) [[unlikely]]
+    t_bindings = new VertexBinding[1024];
+  VertexBinding &e = t_bindings[(struct_va * 2654435761u) >> 22];
+  const u32 generation = g_physicalBufferStructsCache.Generation();
+  if (e.key == struct_va && e.generation == generation) [[likely]]
+    return &e;
+  const GuestBuffer *buf = FindPhysicalBufferByStruct(struct_va);
+  if (!buf || !buf->hasBuffer())
+    return nullptr;
+  const plume::RenderBufferReference ref = buf->bufferRef(0);
+  if (ref.offset > 0xFFFFFFFFull)
+    return nullptr;
+  e.key = struct_va;
+  e.generation = generation;
+  e.buffer = ref.ref;
+  e.offset = u32(ref.offset);
+  e.size = buf->dataSize;
+  return &e;
 }
 
 // Rebuild a GuestBuffer from a fully initialized X360 D3DIndexBuffer /

@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from glsl_ifmerge import merge_ifs  # noqa: E402
 from glsl_bonerow import rewrite_bone_rows  # noqa: E402
 from glsl_early_alpha import add_early_alpha  # noqa: E402
+from glsl_shadow_gather import add_shadow_gather, footprints  # noqa: E402
 
 # Pixel shaders that get the early alpha test behind REBLUE_EARLY_ALPHA (glsl_early_alpha.py, plume's
 # bd_deko3d_early_alpha): the ones whose pixels are mostly cut out ([gpu-shaders] "pixels kept"). The wind
@@ -84,19 +85,61 @@ def variant_texts(glsl):
         for k in range(1, 1 << len(bits)):
             value = sum(b for i, b in enumerate(bits) if k >> i & 1)
             texts.append(glsl[:nl] + f'#define SPIRV_CROSS_CONSTANT_ID_0 {value}u\n' + glsl[nl:])
+    if '#ifdef REBLUE_SHADOW_GATHER' in glsl:
+        nl = glsl.index('\n') + 1
+        texts += [t[:nl] + '#define REBLUE_SHADOW_GATHER\n' + t[nl:] for t in list(texts)]
     if '#ifdef REBLUE_EARLY_ALPHA' in glsl:
-        # plume puts its define right after #version, before the constants.
+        # plume puts its define right after #version, before the constants (and the shadow gather's).
         nl = glsl.index('\n') + 1
         texts += [t[:nl] + '#define REBLUE_EARLY_ALPHA\n' + t[nl:] for t in list(texts)]
     return texts
 
 
-def build_dksh_cache(results, tool, flags, jobs):
-    """{key: dksh} for every variant of every shader, compiled by uam_variants in 'jobs' processes."""
+PS_SWITCH_READ = 'SharedConstants_raw[16u + uint(1u)].x'
+
+
+def switch_mask(glsl):
+    """The bits of the first bool word a pixel shader tests: plume's Deko3DSwitchMask."""
+    mask = 0
+    for m in re.finditer(re.escape(PS_SWITCH_READ) + r'(?: & (\d+)u)?', glsl):
+        if m.group(1) is None:
+            return 0xFFFFFFFF
+        mask |= int(m.group(1))
+    return mask
+
+
+def known_switches():
+    """{pixel shader hash: words} of known_switches.txt."""
+    out = {}
+    with open(os.path.join(HERE, 'known_switches.txt')) as f:
+        for line in f:
+            part = line.split('#')[0].split()
+            if len(part) >= 2:
+                out.setdefault(int(part[0], 16), set()).add(int(part[1], 16))
+    return out
+
+
+def folded_texts(glsl, words):
+    """The texts plume makes with the switches decided, for the settings as shipped (no early alpha)."""
+    mask = switch_mask(glsl)
+    if not mask:
+        return []
+    texts = [t for t in variant_texts(glsl) if '\n#define REBLUE_EARLY_ALPHA\n' not in t]
+    if '#ifdef REBLUE_SHADOW_GATHER' in glsl:
+        texts = [t for t in texts if '\n#define REBLUE_SHADOW_GATHER\n' in t]
+    return [t.replace(PS_SWITCH_READ, f'{w}u') for t in texts for w in sorted({w & mask for w in words})]
+
+
+def build_dksh_cache(results, tool, flags, jobs, known=None):
+    """{key: dksh} for every variant of every shader, compiled by uam_variants in 'jobs' processes. known: also
+    those with the switches decided (known_switches)."""
     with tempfile.TemporaryDirectory() as t:
         work = []
         for n, (key, (stage, glsl)) in enumerate(sorted(results.items(), key=lambda kv: (kv[0][0], str(kv[0][1])))):
-            for v, text in enumerate(variant_texts(glsl)):
+            texts = variant_texts(glsl)
+            if known and stage == 'frag' and key[0] == 'game' and key[1] in known:
+                texts += folded_texts(glsl, known[key[1]])
+            for v, text in enumerate(texts):
                 src = os.path.join(t, f'{n}_{v}.{stage}')
                 with open(src, 'w', newline='\n') as f:
                     f.write(text)
@@ -202,7 +245,7 @@ def main():
     ap.add_argument('--check-uam', default='')
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--uam-variants', default='')
-    ap.add_argument('--uam-flags', type=int, default=431)
+    ap.add_argument('--uam-flags', type=int, nargs='+', default=[431])
     a = ap.parse_args()
 
     jobs = []
@@ -270,6 +313,19 @@ def main():
             results[key] = (stage, glsl)
     print(f'deko3d: {rows} bone row reads as REBLUE_ROW')
 
+    # The sun shadow's footprints as one gather each (glsl_shadow_gather.py), only compiled in with
+    # REBLUE_SHADOW_GATHER defined. Before the early alpha test, which copies main().
+    sites = wanted = receivers = 0
+    for key, (stage, glsl) in list(results.items()):
+        if stage == 'frag' and key[0] == 'game':
+            wanted += footprints(glsl)
+            glsl, n = add_shadow_gather(glsl)
+            sites += n
+            receivers += n > 0
+            results[key] = (stage, glsl)
+    print(f'deko3d: {sites} of {wanted} shadow footprints as one gather (behind REBLUE_SHADOW_GATHER) in '
+          f'{receivers} pixel shaders')
+
     # The early alpha test (glsl_early_alpha.py), only compiled in with REBLUE_EARLY_ALPHA defined.
     early = []
     for key, (stage, glsl) in list(results.items()):
@@ -303,25 +359,25 @@ def main():
     out += [f'    {{"{s}", {o}u, {n}u}},' for s, o, n in host]
     out += ['};', f'const size_t g_deko3dHostShaderCount = {len(host)};', '']
     dksh_note = ''
+    sets = []
     if a.uam_variants:
-        cache = build_dksh_cache(results, a.uam_variants, a.uam_flags, a.jobs)
-        recs = bytearray()
-        for key in sorted(cache):
-            recs += struct.pack('<IQI', DKSH_RECORD_MAGIC, key, len(cache[key])) + cache[key]
-        dpacked = zlib.compress(bytes(recs), 9)
-        out += [f'const unsigned g_deko3dDkshFlags = {a.uam_flags}u;',
-                f'const size_t g_deko3dDkshCount = {len(cache)};',
-                f'const size_t g_deko3dDkshSize = {len(recs)};',
-                f'const size_t g_deko3dDkshCompressedSize = {len(dpacked)};',
-                'const unsigned char g_deko3dDkshCompressed[] = {']
-        for i in range(0, len(dpacked), 32):
-            out.append(','.join(str(x) for x in dpacked[i:i + 32]) + ',')
-        out += ['};', '']
-        dksh_note = f'; DKSH cache: {len(cache)} variants (uam flags {a.uam_flags}), {len(recs)} bytes, {len(dpacked)} packed'
-    else:
-        out += ['const unsigned g_deko3dDkshFlags = 0u;', 'const size_t g_deko3dDkshCount = 0;',
-                'const size_t g_deko3dDkshSize = 0;', 'const size_t g_deko3dDkshCompressedSize = 0;',
-                'const unsigned char g_deko3dDkshCompressed[] = {0};', '']
+        known = known_switches()
+        for n, flags in enumerate(a.uam_flags):
+            # Only for the first flags, the settings as shipped: the lit shaders take long.
+            cache = build_dksh_cache(results, a.uam_variants, flags, a.jobs, known if n == 0 else None)
+            recs = bytearray()
+            for key in sorted(cache):
+                recs += struct.pack('<IQI', DKSH_RECORD_MAGIC, key, len(cache[key])) + cache[key]
+            dpacked = zlib.compress(bytes(recs), 9)
+            out += [f'static const unsigned char s_dksh{flags}[] = {{']
+            for i in range(0, len(dpacked), 32):
+                out.append(','.join(str(x) for x in dpacked[i:i + 32]) + ',')
+            out += ['};', '']
+            sets.append(f'    {{{flags}u, {len(cache)}, {len(recs)}, {len(dpacked)}, s_dksh{flags}}},')
+            dksh_note += (f'; DKSH cache: {len(cache)} variants (uam flags {flags}), {len(recs)} bytes, '
+                          f'{len(dpacked)} packed')
+    out += ['const Deko3DDkshSet g_deko3dDkshSets[] = {'] + (sets or ['    {0u, 0, 0, 0, nullptr},']) + [
+        '};', f'const size_t g_deko3dDkshSetCount = {len(sets)};', '']
     out += ['} // namespace bd::gpu', '']
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'w') as f:

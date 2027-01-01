@@ -86,6 +86,7 @@ of a pixel shader, while the draw thread waited for that pipeline. The same vari
 each, so it was not reproduced. Changes after it:
 
 - `bd_deko3d_uam_flags` (default 431 = 447 without 16): no second compile.
+- `bd_deko3d_shader_order` (default on) adds 65536 + 131072 to them: the instruction order (docs/SWITCH.md).
 - The build compiles every variant with uam on the PC (`tools/switch/deko3d/uam_variants.cpp`,
   `make_dk_shaders.py --uam-variants`): 286 variants for the 142 game shaders (every combination of the
   `g_SpecConstants` bits each one reads) and re:Blue's 17, 1.8 MB, 0.6 MB in the NRO. The console loads them as its

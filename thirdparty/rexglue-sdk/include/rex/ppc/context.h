@@ -14,6 +14,7 @@
 #pragma once
 
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -144,6 +145,15 @@ constexpr uint32_t kRoundUp = 0x02;
 constexpr uint32_t kRoundDown = 0x03;
 constexpr uint32_t kRoundMask = 0x03;
 
+// 1: guest code always runs with denormals flushed to zero, as the Xenon's VMX
+// unit does and its scalar FPU does not; the mode is set once a thread
+// (InitHost) and the flush-mode calls the recompiled code makes do nothing. An
+// FPCR write drains the Cortex-A57's pipeline. Not exact for scalar values that
+// are denormal as a float (a title checks its own first).
+#ifndef REX_FPCR_ONE_MODE
+#define REX_FPCR_ONE_MODE 0
+#endif
+
 struct FPSCRRegister {
   uint32_t csr;
 
@@ -156,13 +166,15 @@ struct FPSCRRegister {
 
   // Bits the guest owns; the rest is host policy seeded by InitHost.
   static constexpr uint32_t GuestMask = uint32_t(RoundMaskVal) | uint32_t(FlushMask);
+  // Bits that are always set while guest code runs.
+  static constexpr uint32_t ForcedMask = REX_FPCR_ONE_MODE ? uint32_t(FlushMask) : 0u;
 
   inline uint32_t getcsr() noexcept { return Platform::getcsr(); }
   inline void setcsr(uint32_t csr) noexcept { Platform::setcsr(csr); }
 
   // Restoring the whole word would unmask every FP exception when csr is 0.
   inline void restoreGuestBits(uint32_t saved) noexcept {
-    csr = (getcsr() & ~GuestMask) | (saved & GuestMask);
+    csr = (getcsr() & ~GuestMask) | (saved & GuestMask) | ForcedMask;
     setcsr(csr);
   }
 
@@ -173,10 +185,16 @@ struct FPSCRRegister {
 
   inline void storeFromGuest(uint32_t value) noexcept {
     csr &= ~RoundMaskVal;
-    csr |= Platform::GuestToHost[value & kRoundMask];
+    csr |= Platform::GuestToHost[value & kRoundMask] | ForcedMask;
     setcsr(csr);
   }
 
+#if REX_FPCR_ONE_MODE
+  inline void enableFlushModeUnconditional() noexcept {}
+  inline void disableFlushModeUnconditional() noexcept {}
+  inline void enableFlushMode() noexcept {}
+  inline void disableFlushMode() noexcept {}
+#else
   inline void enableFlushModeUnconditional() noexcept {
     csr |= FlushMask;
     setcsr(csr);
@@ -200,13 +218,70 @@ struct FPSCRRegister {
       setcsr(csr);
     }
   }
+#endif
 
   inline void InitHost() noexcept {
     csr = getcsr();
     Platform::InitHostExceptions(csr);
+    csr |= ForcedMask;
     setcsr(csr);
   }
 };
+
+//=============================================================================
+// Single-precision moves (lfs / stfs)
+//=============================================================================
+
+// Titles copy integers and text through float registers. With denormals always
+// flushed (REX_FPCR_ONE_MODE) the plain conversions turn a small one into zero;
+// a double holds every denormal single as a normal number, so making the two
+// conversions by integer keeps it. A post-codegen step writes these where a
+// value may be a copy. With two modes they are the plain conversions.
+// The check is on the converted value: only one that came out as zero is looked
+// at again.
+#if REX_FPCR_ONE_MODE
+[[gnu::noinline, gnu::cold]] inline double LoadSingleZero(float v) noexcept {
+  uint32_t bits;
+  std::memcpy(&bits, &v, 4);
+  const double d = double(int32_t(bits & 0x007FFFFFu)) * 0x1p-149;
+  return (bits >> 31) ? -d : d;
+}
+[[gnu::noinline, gnu::cold]] inline float StoreSingleZero(double v) noexcept {
+  // To nearest, ties to even; 2^23 is the smallest normal single.
+  const double scaled = std::fabs(v) * 0x1p149;
+  uint32_t r = uint32_t(scaled);
+  const double rest = scaled - double(r);
+  if (rest > 0.5 || (rest == 0.5 && (r & 1)))
+    ++r;
+  r |= uint32_t(std::signbit(v)) << 31;
+  float f;
+  std::memcpy(&f, &r, 4);
+  return f;
+}
+#endif
+
+inline double LoadSingle(float v) noexcept {
+  const double d = double(v);
+#if REX_FPCR_ONE_MODE
+  if (d == 0.0) [[unlikely]]
+    return LoadSingleZero(v);
+#endif
+  return d;
+}
+
+inline float StoreSingle(double v) noexcept {
+  const float f = float(v);
+#if REX_FPCR_ONE_MODE
+  if (f == 0.0f && v != 0.0) [[unlikely]]
+    return StoreSingleZero(v);
+#endif
+  return f;
+}
+
+// Rounds to single as frsp does, keeping a denormal result.
+inline double RoundSingle(double v) noexcept {
+  return LoadSingle(StoreSingle(v));
+}
 
 }  // namespace rex::ppc
 

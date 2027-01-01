@@ -253,7 +253,10 @@ constexpr SettingOption kHudMode[] = {
 constexpr SettingOption kMSAA[] = {{.text = "Off", .num = 0, .key = "opt.off"},
                                    {.text = "2x", .num = 2},
                                    {.text = "4x", .num = 4},
-                                   {.text = "8x", .num = 8}};
+#if !defined(__SWITCH__) // gpu::kMaxMSAA
+                                   {.text = "8x", .num = 8},
+#endif
+};
 constexpr SettingOption kSuperSampling[] = {
     {.text = "Off", .num = 1, .key = "opt.off"},
     {.text = "On", .num = 2, .key = "opt.on"}};
@@ -288,7 +291,10 @@ constexpr SettingOption kShadowQuality[] = {
     {.text = "1x", .num = 1.0, .num2 = 1024},
     {.text = "2x", .num = 2.0, .num2 = 2048},
     {.text = "3x", .num = 3.0, .num2 = 4096},
-    {.text = "4x", .num = 4.0, .num2 = 8192}};
+#if !defined(__SWITCH__) // gpu::kMaxShadowDimension
+    {.text = "4x", .num = 4.0, .num2 = 8192},
+#endif
+};
 // Quality Preset row: "Custom" (index kPresetCustom) is a read-only state
 // shown when the current settings match no bundle, never a selectable target.
 // Keys come from gpu::ToString so this row and the installer's tier buttons
@@ -750,7 +756,8 @@ constexpr SettingRow kGraphicsSettings[] = {
                            static_cast<i32>(v));
                      }},
      .options = kSuperSampling,
-     .count = OptCount(kSuperSampling)},
+     .count = OptCount(kSuperSampling),
+     .hidden = HiddenOnSwitch},
     {.label = "settings.graphics.anisotropic.label",
      .group = "menu.header.detail",
      .desc = "settings.graphics.anisotropic.desc",

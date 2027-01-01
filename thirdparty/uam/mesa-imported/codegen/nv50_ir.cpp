@@ -23,6 +23,7 @@
 #include "codegen/nv50_ir.h"
 #include "codegen/nv50_ir_target.h"
 #include "codegen/nv50_ir_driver.h"
+#include "codegen/nv50_ir_pressure.h"
 
 // fincs-edit: these are actually not needed
 //extern "C" {
@@ -1278,6 +1279,9 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
    // banjo-nx (2026-10-19): bit 0 tested directly (NV50_IR_DEBUG_BASIC is 0 without DEBUG): UAM_IR_DEBUG tooling.
    if (prog->dbgFlags & 1)
       prog->print();
+
+   if (nv50_ir::g_pressureLimit)
+      nv50_ir::lowerPressure(prog, nv50_ir::g_pressureLimit); // re:Blue (2026-12-31), nv50_ir_pressure.cpp
 
    if (!prog->registerAllocation()) {
       ret = -4;

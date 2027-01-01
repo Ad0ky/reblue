@@ -149,9 +149,13 @@ void ApplyGuestDrawState(VideoState &s, const GuestDrawState &g) {
 // ALPHA_DESTBLEND[28:24], raw D3DBLEND/D3DBLENDOP. RB_COLORCONTROL bit 31 is
 // the alpha master enable.
 void CaptureGuestDrawState(u32 device_guest, GuestDrawState &g) {
-  g = GuestDrawState{};
-  g.renderPassId = CurrentRenderPassId();
   const auto *dev = bd::mem::at<const D3DDevice>(device_guest);
+  const auto *rs = bd::mem::at<const BdRenderStateCache>(kRenderStateCacheVa);
+  // Cleared only when a part is not read: with both, every field is written
+  // below (a new field has to be, too).
+  if (!dev || !rs)
+    g = GuestDrawState{};
+  g.renderPassId = CurrentRenderPassId();
   if (!dev)
     return;
   g.device = true;
@@ -163,7 +167,6 @@ void CaptureGuestDrawState(u32 device_guest, GuestDrawState &g) {
     g.vsBool[i] = u32(dev->vsBoolConstants[i]);
     g.psBool[i] = u32(dev->psBoolConstants[i]);
   }
-  const auto *rs = bd::mem::at<const BdRenderStateCache>(kRenderStateCacheVa);
   if (!rs)
     return;
   g.cache = true;
@@ -183,6 +186,35 @@ void CaptureGuestDrawState(u32 device_guest, GuestDrawState &g) {
   g.stencilWriteMask = rs->stencilWriteMask;
   g.colorWriteEnable = rs->colorWriteEnable;
 }
+
+#if REBLUE_UBO_CONSTANTS
+namespace {
+// Whether the four lit surface shaders give this draw alpha 1 everywhere: their
+// output alpha is the base texture's (1 without one, or with the toon shader's
+// g_bIgnoreAlpha) x g_vObjectDiffuse.w (c3) x the vertex colour's, which the
+// vertex shaders replace by 1 unless their switch 4 is on (always, for the
+// wind shader). For the counters only.
+u32 OpaqueState(const VideoState &s, const GuestDrawState &g) {
+  const auto *ps = s.pipelineState.pixelShader;
+  const u64 hash = ps && ps->shaderCacheEntry ? ps->shaderCacheEntry->hash : 0;
+  const bool toon = hash == 0xDEE2B1556C478B0Cull;
+  const bool wind = hash == 0xBEE9FB4516ADF0EFull;
+  if (!toon && !wind && hash != 0xFB83DD3F5E67CEB7ull &&
+      hash != 0xEB3ADDDCA069A291ull)
+    return 0;
+  const bool textured = (g.psBool[0] & 1u) != 0;
+  const bool ignores = toon && (g.psBool[0] & (1u << 29)) != 0;
+  if (textured && !ignores && !(s.textures[0] && s.textures[0]->opaque))
+    return 0;
+  if (MirroredConstant(kPixelBank, 3, 3) != 1.0f)
+    return 0;
+  return !wind && (g.vsBool[0] & 16u) != 0 ? pass_timer::kDrawOpaqueButVertex
+                                           : pass_timer::kDrawOpaque;
+}
+} // namespace
+#else
+static u32 OpaqueState(const VideoState &, const GuestDrawState &) { return 0; }
+#endif
 
 bool Video::FlushRenderState(u32 device_guest) {
   std::lock_guard lock(state().mutex);
@@ -260,11 +292,19 @@ bool Video::FlushRenderStateLocked(u32 device_guest,
   // D3D12 retains the bound pipeline across draws in a command list, so a clean
   // pipelineState can skip both the cache lookup and the bind.
   // BeginCommandList force-dirties this on every command list reset.
+  const u64 switches =
+      device_guest ? FoldedSwitches(s.pipelineState, captured->vsBool[0],
+                                    captured->psBool[0])
+                   : 0;
+  if (switches != s.current_switches) {
+    s.current_switches = switches;
+    s.dirtyStates.pipelineState = true;
+  }
   if (s.dirtyStates.pipelineState) {
     PipelineState lookup = s.pipelineState;
     SanitizePipelineState(lookup);
     bool built = false;
-    auto *pso = GetOrCreatePipeline(lookup, &built);
+    auto *pso = GetPipelineFor(lookup, switches, &built);
     if (!pso) {
       u32 n;
       if (DiagShouldLog(4, s.render_target, &n)) {
@@ -439,6 +479,8 @@ bool Video::FlushRenderStateLocked(u32 device_guest,
                                  (u32(p.destBlend) & 0xFF) << 16;
                          if (p.stencilEnable)
                            st |= pass_timer::kDrawStencil;
+                         if (pass_timer::CountsHiddenDraws() && captured)
+                           st |= OpaqueState(s, *captured);
                          if ((p.colorWriteEnable & 0xFu) == 0)
                            st |= pass_timer::kDrawNoColor;
                          if (!p.zEnable || p.zFunc == F::ALWAYS)

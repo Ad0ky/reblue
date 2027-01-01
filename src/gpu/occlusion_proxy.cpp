@@ -25,6 +25,7 @@
  *          See LICENSE file in the project root for full license text.
  */
 #include "gpu/occlusion_proxy.h"
+#include "gpu/depth_first.h"
 
 #include <algorithm>
 #include <atomic>
@@ -146,6 +147,7 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat color,
 
 void Report(VideoState &s, Slot &slot) {
 #if defined(PLUME_DEKO3D)
+  depth_first::End(s); // counts the pixels a box keeps
   plume::Deko3DReportShaderCounters(s.command_list, slot.counters.get(),
                                     slot.reports);
 #endif
@@ -207,6 +209,7 @@ void Exec(const Pending &p) {
   const bool calibrate = slot.entries.empty();
   plume::RenderPipeline *always =
       calibrate ? Pipeline(s, rt->format, ds->format, 2) : nullptr;
+  g_seed_reason = SeedReason::kOther;
   if (!pso || (calibrate && !always) || !Video::BindDrawFramebufferLocked())
     return;
 

@@ -48,11 +48,11 @@ using InvokeFn = void (*)(void *closure, const u8 *payload, u32 size);
 
 // Room in the calling thread's batch for a record of 'closure_size' +
 // 'payload_size' bytes: returns where the closure goes (the payload follows
-// it at payload_offset).
+// it at payload_offset). Sends the batch on first when it has grown large.
+// Null on the render thread, where the caller runs the closure itself.
+// 'keeps': the record may run with the state's lock kept (gpu/state_mutex.h).
 void *Append(u32 closure_size, u32 payload_size, InvokeFn invoke,
-             u32 &payload_offset);
-// Sends the batch on when it has grown large.
-void AfterAppend();
+             u32 &payload_offset, bool keeps);
 // After a draw: sends the batch on every few draws (and wakes the render
 // thread), not after each one: one lock, copy and wake per chunk.
 void AfterDraw();
@@ -84,6 +84,11 @@ void Stop();
 // may be parked in a record that waits on the thread shutting down).
 void Abandon();
 
+// The game's drawing thread has issued a frame's last draw: what its batch
+// still holds goes to the render thread. Left there, it would run after the
+// frame was shown, with the first batch of the next one.
+void EndFrame();
+
 // Waits until every record issued so far has run. Inline, and on the render
 // thread itself, it returns at once.
 // 'site' names the caller in the report.
@@ -100,9 +105,9 @@ inline void SyncIfThreaded(const char *site = __builtin_FUNCTION()) {
 // one per call. What f captures must stay valid until it runs (host objects
 // do: they are destroyed a frame later, after the fence), and f must be
 // trivially copyable (it is copied as bytes).
-template <class F> void Run(F &&f) {
+template <bool kKeeps = false, class F> void Run(F &&f) {
   using Fn = std::decay_t<F>;
-  if (!detail::g_threaded || OnRenderThread()) {
+  if (!detail::g_threaded) {
     f();
     return;
   }
@@ -113,16 +118,24 @@ template <class F> void Run(F &&f) {
     return;
   u32 payload_offset = 0;
   void *at = detail::Append(u32(sizeof(Fn)), 0, &detail::Invoke<Fn>,
-                            payload_offset);
+                            payload_offset, kKeeps);
+  if (!at) {
+    f();
+    return;
+  }
   new (at) Fn(std::forward<F>(f));
-  detail::AfterAppend();
 }
 
-// Like Run, with 'size' bytes copied from 'bytes' now: f(const u8 *data,
+// Run, for the state a draw needs: f takes the state's lock as a BatchLock or
+// not at all, itself and in all it calls, so the render thread need not give
+// that lock back before it.
+template <class F> void RunKept(F &&f) { Run<true>(std::forward<F>(f)); }
+
+// Like RunKept, with 'size' bytes copied from 'bytes' now: f(const u8 *data,
 // u32 size) gets the copy (inline, the original).
 template <class F> void RunBytes(const void *bytes, u32 size, F &&f) {
   using Fn = std::decay_t<F>;
-  if (!detail::g_threaded || OnRenderThread()) {
+  if (!detail::g_threaded) {
     f(static_cast<const u8 *>(bytes), size);
     return;
   }
@@ -132,11 +145,14 @@ template <class F> void RunBytes(const void *bytes, u32 size, F &&f) {
     return;
   u32 payload_offset = 0;
   void *at = detail::Append(u32(sizeof(Fn)), size, &detail::Invoke<Fn>,
-                            payload_offset);
+                            payload_offset, true);
+  if (!at) {
+    f(static_cast<const u8 *>(bytes), size);
+    return;
+  }
   new (at) Fn(std::forward<F>(f));
   if (size)
     std::memcpy(static_cast<u8 *>(at) + payload_offset, bytes, size);
-  detail::AfterAppend();
 }
 
 // A draw, queued only (the caller records inline itself when not threaded):
@@ -151,7 +167,9 @@ template <class W, class F> void RunDraw(u32 size, W &&write, F &&f) {
     return;
   u32 payload_offset = 0;
   void *at = detail::Append(u32(sizeof(Fn)), size, &detail::Invoke<Fn>,
-                            payload_offset);
+                            payload_offset, true);
+  if (!at)
+    return; // the render thread itself issues no draws
   new (at) Fn(std::forward<F>(f));
   write(static_cast<u8 *>(at) + payload_offset);
   detail::AfterDraw();
@@ -159,7 +177,8 @@ template <class W, class F> void RunDraw(u32 size, W &&write, F &&f) {
 
 // Records issued and run since the last call, and the times a caller waited
 // in Sync() (the profiler's report).
-void Stats(u64 &issued, u64 &syncs, u64 &sync_us, u64 &full_waits);
+void Stats(u64 &issued, u64 &batches, u64 &syncs, u64 &sync_us,
+           u64 &full_waits);
 // Microseconds callers have waited in Sync() since start (not reset).
 u64 SyncMicrosTotal();
 // The callers that waited most, per frame ("name n, ..."), since the last

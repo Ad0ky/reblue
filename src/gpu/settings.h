@@ -89,22 +89,38 @@ struct PresetBundle {
   ReflectionQuality reflectionQuality;
 };
 
+#if defined(__SWITCH__)
+// What the Tegra X1 can draw. The PC's Ultra (a 2560x1440 scene with 8x
+// multisampling and an 8192 shadow map) hung its GPU, and the game with it.
+// Settings holds every value to these, whatever the config file says.
+inline constexpr i32 kMaxSuperSampling = 1;
+inline constexpr i32 kMaxMSAA = 4;
+inline constexpr i32 kMaxShadowDimension = 4096;
+inline constexpr f64 kMaxShadowDistance = 3.0;
+#endif
+
 inline constexpr PresetBundle kPresets[kQualityPresetCount] = {
 #if defined(__SWITCH__)
-    // Tegra X1: 2x anisotropic filtering on Low; 16x samples up to eight
-    // times more texels for every oblique surface.
+    // 2x anisotropic filtering on Low; 16x samples up to eight times more
+    // texels for every oblique surface.
     /* Low    */ {1, 0, 2, 1.0, 1024, PostQuality::Low,
                   ReflectionQuality::Low},
+    /* Medium */ {1, 0, 4, 2.0, 2048, PostQuality::Low,
+                  ReflectionQuality::Medium},
+    /* High   */ {1, 2, 8, 2.0, 2048, PostQuality::Medium,
+                  ReflectionQuality::Medium},
+    /* Ultra  */ {1, 4, 16, 3.0, 4096, PostQuality::High,
+                  ReflectionQuality::High},
 #else
     /* Low    */ {1, 0, 16, 1.0, 1024, PostQuality::Low,
                   ReflectionQuality::Low},
-#endif
     /* Medium */ {1, 4, 16, 2.0, 4096, PostQuality::Medium,
                   ReflectionQuality::Medium},
     /* High   */ {2, 4, 16, 2.0, 4096, PostQuality::High,
                   ReflectionQuality::High},
     /* Ultra  */ {2, 8, 16, 4.0, 8192, PostQuality::High,
                   ReflectionQuality::High},
+#endif
 };
 
 // Every cvar default below comes from this bundle, so the settings a fresh
@@ -112,7 +128,7 @@ inline constexpr PresetBundle kPresets[kQualityPresetCount] = {
 // to sit near one. The installer reads the same row the menu does, so the
 // wizard opens on Medium instead of Custom.
 #if defined(__SWITCH__)
-// The Switch GPU (Tegra X1) cannot afford Medium's MSAA and 4096 shadow maps.
+// The one that leaves the most of the frame to the scene.
 inline constexpr QualityPreset kDefaultPreset = QualityPreset::Low;
 #else
 inline constexpr QualityPreset kDefaultPreset = QualityPreset::Medium;

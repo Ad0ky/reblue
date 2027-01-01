@@ -208,7 +208,24 @@ void Video::ReissueSurface(GuestTexture *surface) {
     return;
   auto &s = state();
   std::lock_guard lock(s.mutex);
+  // The game starts anew with this surface: what a texture still shows of it
+  // moves over instead of being copied.
+  GuestTexture *before =
+      SkipTargetCopies() ? surface->sourceSurface : nullptr;
+  if (!before && surface->destinationTextures.size() == 1) {
+    GuestTexture *dst = *surface->destinationTextures.begin();
+    if (HandOverSurfaceLocked(s, surface))
+      before = dst;
+  }
   DrainResolveLinksLocked(s, surface, /*aliasable_only=*/false);
+  // On the console a surface that is taken again still holds what was in it
+  // (EDRAM), and the copy left it there. Now the texture has it: a link the
+  // other way, followed at the next bind (MaterializeInboundLocked) unless that
+  // writes over all of it.
+  if (before && before != surface && before->texture) {
+    surface->sourceSurface = before;
+    before->destinationTextures.insert(surface);
+  }
 }
 
 } // namespace bd::gpu

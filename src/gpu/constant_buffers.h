@@ -133,6 +133,20 @@ void BindDrawConstants(plume::RenderCommandList *list);
 // of a byte-swapped 4 KiB block per stage and draw. Set 5 is not used then:
 // BindDeltaConstants binds the three slots directly.
 bool DeltaConstantsEnabled();
+// The render thread's copy of a register's component, as the draws recorded so
+// far left it (threaded, with the in-place constants; else 0).
+float MirroredConstant(ConstantBank bank, u32 reg, u32 component);
+// With the in-place constants: the three blocks as the GPU holds them after
+// the updates recorded so far (null/0: not all known).
+struct HeldConstants {
+  const u8 *vertex = nullptr, *pixel = nullptr;
+  const SharedConstants *shared = nullptr;
+  u32 vertexBytes = 0, pixelBytes = 0;
+  // Vertex registers changed since the last of depth_first's and hidden_draws'
+  // own draws, a bit each; for those to clear once they have sent them.
+  u64 *changedForWalls = nullptr, *changedForTests = nullptr;
+};
+HeldConstants ConstantsHeld();
 // The D3D float setters: registers [start, start + count) of the bank were
 // written. The in-place update looks only at these (plus a few the engine
 // writes inline, and a sampled check of the rest).

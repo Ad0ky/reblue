@@ -377,6 +377,12 @@ How to measure on the console:
   the stacks every 1 ms (the game runs a little slower while it does). Keep the
   matching `reblue.elf` to read the addresses.
 
+Since 2026-12-30 `-Lto` and `-Pgo` also reach plume and the SDK's libraries
+(FFmpeg takes the profile only); `-NoOptLibs` leaves them out as before. The
+files kept out of LTO are listed in the top-level `CMakeLists.txt`; the SDK's
+UI library and Xenos plugin take the profile only (their Vulkan functions have
+the names of plume's volk variables, and the LTO link refuses that).
+
 ## Known gaps
 
 - Boots to the first frames on a console; not played further yet.
@@ -812,7 +818,8 @@ Changes from this pass (none touches the picture):
   the 10 changed copies behave as before the change.
   Found on the way, not caused by it and still open: sub_82279250's copy
   differs from the original in 7 of 300 runs (f13 and a stack word), with the
-  flush skip off as well.
+  flush skip off as well. (Closed 2026-12-30: GCC's default contraction fused
+  a separate multiply and add. With -ffp-contract=off, 0 of 300.)
 
 Measurements added for the next decision:
 
@@ -1189,6 +1196,23 @@ step). The Main Thread's update in the street's windows: 25.8, 29.7, 31.3,
 1-3 ms, 5-10 %. The frame rate does not move: in those windows the Draw
 Thread renders 36-44 ms and the Main Thread waits for it 7-19 ms a step.
 
+## Shadow culling was off since 2026-11-17 (found 2026-12-30)
+
+`[shadow-cull]` in every log from 46feff5 (2026-11-17) on: `0 of ~30,000 sun
+shadow casters left out`, with the test on and the matrices agreeing; 9215cd7,
+one commit before, left out 40-53 %. c3f6f74 had given every caster 5 % of the
+outline's size as room for the camera moving between the two passes. The
+outline reaches to the far plane, so 5 % of it was more than the town. No run
+since measured with shadow culling, the 1.3.6-to-now comparison included.
+
+Now the room follows the camera: twice the eye's movement since the last shadow
+map, a view volume 10 % wider and taller for the turn, and no culling in a frame
+after a cut or a turn of more than 1.5 degrees. Host test (400 random cameras
+moving in a town, 60,000 casters, the main pass's camera up to one frame of
+movement off): 73 % left out against 5.7 % before, none whose shadow volume
+enters the real view. Not measured on the console yet. Check the
+`[shadow-cull]` line's count, not only its "on".
+
 ## Cheats menu and fast-forward (2026-12-30)
 
 L3 + R3, after the Lost Odyssey port's menu. `engine/cheat_menu.cpp` runs in the
@@ -1211,3 +1235,662 @@ stopped (`CutscenePause::HoldForMenu`); `ui/cheat_overlay.cpp` draws a copy.
 - Its button is L3 (`bd_fast_forward_button`: R3 or Minus instead), on and off. The game
   reads raw buttons 6 and 7 (L3, R3) only behind its debug flags and in its
   tools, and 5 (Back) otherwise only in the camp menu (`sub_822D8238`).
+
+The loading test looks at the icon's fade (Loader +0x84): its task (+0x88) lives on
+once made, so testing the task alone kept the menu shut for good (fixed
+2026-12-30). A refused L3 + R3 now writes its reason to the log (`[cheats]`).
+
+## One float mode, LTO on the libraries, exact float contraction (2026-12-30)
+
+Three ideas from ChanseyIsTheBest/renut_nx_ultimate_base's guides (GPL-3.0:
+ideas only, own implementation). Not measured on the console yet.
+
+- **`-ffp-contract=off` and `-fno-strict-aliasing`** on the game code, re:Blue's
+  and the LTO link. GCC fuses separate multiplies and adds by default. The
+  Xenon's own fused vector operations (`vmaddfp`, `vnmsubfp`) are now said in the
+  generator (`rex::ppc::simde_mm_vmaddfp`, `_vnmsubfp`); the scalar ones were
+  `std::fma` already.
+- **LTO and PGO on plume and the SDK** (see Profile-guided optimisation).
+- **One float mode** (`-OneFloatMode`, `REX_FPCR_ONE_MODE`, off). The recompiled
+  code switches FPCR between vector math (denormals flushed) and scalar math (not
+  flushed); each write drains the A57's pipeline. With this all game code runs
+  flushed: 4,860 FPCR writes in the localized copies become 0. The copies are
+  11 % fewer instructions by that alone, 11 % more with the exact moves below
+  (mostly their slow paths, which PGO puts aside). Not exact: a scalar single under 2^-126 becomes zero.
+  Harmless for a value fading out, wrong for a small integer the game copies
+  through a float register, so it is counted first:
+  1. `run-switch-build.bat -DenormalCensus` (build folder `out\switch-census`,
+     slower than a normal build). Play a town, a battle, the menus, a cutscene.
+     It writes `sdmc:/switch/reblue/denormals.txt` every 15 s.
+  2. `run-switch-build.bat -DenormalReport <denormals.txt>` names the places (in
+     `switch-build.log`). It needs `out\switch-host\denormal_sites.txt` of that
+     same build.
+
+  First count (2026-12-30, 6 minutes: cheats menu, castle street, events, a
+  battle): 474 places in 23 functions of 138,018 places. By number nearly all is
+  the reverb's tail (`sub_8267E...`) and movement fading to nothing. But eleven
+  functions copy integers, packed coordinates or text with lfs / stfs (item
+  records, `bdMindowsCreateNode`'s 120x6, the characters of a name): flushed,
+  those would be zeros. So `tools/switch/single_moves.py` (host stage, every
+  build) follows each float register through each function and marks the loads
+  and stores whose value may be a copy (26,553 of 51,402 and 30,138 of 41,355);
+  `rex::ppc::LoadSingle` / `StoreSingle` keep a denormal there. Every denormal
+  single was tested both ways. A plain copy costs one compare more and no
+  conversion. What is still flushed is arithmetic's.
+
+Each of these changes the code the profile was taken from: take a new PGO profile
+with the options the final build uses.
+
+`localize_check.py` (AArch64 under qemu, 40 runs a copy, 854 copies, against the
+code before): 11 copies differed from their originals before the change, 13 after.
+New: `sub_824908B0` by denormals in the test's random registers (GCC may move a
+scalar operation over an FPCR write), `sub_82492948` by a NaN's payload bits.
+With `--define REX_FPCR_ONE_MODE=1`, after `single_moves.py`: 11 of the 42 that
+had differed in any form still do, nine of them as before the change, the others
+by a NaN's payload and in one run of a test that mostly crashes.
+
+## Graphics presets (2026-12-30)
+
+Choosing Ultra stopped the game: the PC's bundle asks for a 2560x1440 scene with
+8x MSAA and an 8192 shadow map, and the next `dkQueueAcquireImage` aborted on a
+queue already in error. The Switch has its own bundles now (`gpu/settings.h`, no
+supersampling, at most 4x MSAA and a 4096 shadow map), and values past those
+limits from an old config are held to them, so a saved Ultra still starts. The
+new Ultra was drawn on the console the same day (title and settings screens).
+
+## Shader instruction order and barriers (2026-12-31)
+
+`bd_deko3d_shader_order` (on; read at start): uam patch 9
+(`thirdparty/uam/PATCHES.md`, `nv50_ir_order.cpp`, our own code; the idea of
+ordering after register allocation from renut_nx_ultimate_base's uam patches 18
+and 45, which report 27.6 -> 26.3 ms in PGR3 and, with a third pass, 1.2 ms in
+Unleashed). The same instructions and registers in another order, so the same
+picture. The build compiles every shader both ways (`host-stage.sh`,
+`uam_flags`), so either setting starts from the build's cache; the vertex
+variants with folded masks are compiled on the console in the first run of each
+setting, so compare second runs.
+
+Checked on the build machine over the 290 variants (18,699 blocks, 3,906
+changed): 0 errors in values or timing, four planted mistakes caught; with the
+setting off the code is byte for byte the old one. Estimated clocks of one warp
+(all blocks once, waits included): all variants -9.5 %, buildings
+(FB83DD3F5E67CEB7) -6.5 %, characters' vertex shader (941E04676ACE94C0) -17 %.
+Other warps run in those waits, so the frame gains less than that.
+
+First A/B (2026-12-31, 720p, castle street, same build, early alpha off in both;
+GPU ms): on 57.7 / 62.6 / 58.8 / 39.9 / 31.9, off 60.7 / 65.4 / 53.0 / 35.2 / 31.3,
+with other K vertices and K pixels in each window. A fit of the "off" windows by
+vertices and pixels puts "on" about 2 ms lower on average, but the fit itself
+misses by up to 3 ms: not proven. A run standing still would settle it.
+
+What bounds it: the buildings' pixel shader is ~100 blocks, mostly tests of the
+draw's bool constants (19 bits of `g_Booleans`), and uam waits for all barriers
+at each block's start. Folding those bits per pipeline, as
+`bd_deko3d_fold_vs_masks` does for vertex shaders, was not tried then (see
+"Copies, switches and tiles" below): with the
+castle street's own values (`[gpu-bools]`) the shader goes 1,224 -> 828
+instructions but the ones that go are skipped by jumps today, and registers only
+63 -> 59 (the shadow filter needs them).
+
+## Loaded resources found through an index (2026-12-31)
+
+`bd_resource_index` (on; read at start; `src/engine/resource_index.cpp`). Each
+kind of resource (textures, models, motions, sounds...) has a manager with a
+linked list of what is loaded. `bdSoundFindCueByName`, every kind's search by
+name, reads two cache lines an item from the first on, and a new item's
+constructor walks the list for its end (`sub_8217AE90`, textures): 5-12 % of the
+Main Thread in the castle street, an estimated 1.5-3 ms. Items are added at the
+end by thirteen constructors, which name them at once, and taken out only by
+`sub_8217D338`, once a frame and only when the manager is flagged. So an index
+(items in order, CRC to item) follows the additions from its last item and is
+made anew after a removal pass. Threads other than the one that runs that pass
+use the game's code.
+
+Checked on the build machine against the game's code on a second copy of memory:
+419,464 searches (357,603 found something), 10,892 additions, 9,392 removals, the
+same results and the same memory. On the console the first 20,000 calls and one
+in 256 after that also run the game's search; a difference is logged and turns
+the index off. `bd_frame_profile` adds `[resource-index]` every 10 s: searches,
+additions, items not walked, indexes made. Both functions left `localized.txt`.
+
+First run (2026-12-31 10:26, 720p): 20,000 calls identical, and the estimate above
+was wrong. The street itself has no searches and no additions: all 14,000 searches
+and 6,700 additions were while loading (7-13 million list items a 10 s window not
+walked, lists of up to 6,549 items). The profile windows the estimate came from
+included the loads. No gain in the street's frame rate; the castle's load took
+4.0 s, as before (its calls were still being checked, so both searches ran).
+
+## Upstream since 1.3.1, checked for speed and for the Undersea Caverns crash (2026-12-31)
+
+re:Blue 1.6.0 (225 commits past our base), ReXGlue 0.16.1 (811 past ours).
+Nothing taken:
+- `d4ce8b0` (bones, shadows, interpolation): its bone work only runs with frame
+  interpolation, which is off in the slow scenes (30 fps cap); its partial
+  constant swap is what `bd_deko3d_delta_constants` already does.
+- `9993c3d` (per-draw textures and samplers): remembers each texture slot between
+  draws. Here that work is on the render queue thread, not one of the limits;
+  worth another look only if it becomes one.
+- ReXGlue's jump table fixes (`aeaeadd`, `7d8175e`, `5f7e1d4`): all 358 tables in
+  `generated/` were compared with the limit the game tests before them: 350 have
+  exactly that many cases, the other 8 (no plain compare in reach) were read by
+  hand or have more cases than they can use, none fewer. Its fixes for `rotld`,
+  `crnot`, `crset`, `crclr`, `crmove` and `mftbu`: the game's code has none of them.
+  So the crash is not one of those.
+
+## Three steps towards 30 fps at 720p (2026-12-31)
+
+Each has its own setting, on by default and read at start; none changes the picture.
+
+### Animation poses natively, on two cores
+
+`bd_native_anim_sample`, `bd_anim_two_cores` (`src/engine/anim_pose.h`,
+`anim_sample.cpp`). Sampling the animation clips (`sub_82289888` and what it calls)
+is the largest part of the Main Thread in the street. A clip is flattened once into
+a compact copy (`Plan`: which bones it moves, its curves and keys in the order they
+are read), and the pose is computed from that with the same operations and roundings.
+The copy needs no guest memory and has no shared state, so a helper thread can do it:
+at a step's first `bdAnimationUpdate` the poses the last step wanted are given to it,
+at the times the game will ask for (cursor + rate * speed, wrapped or held at the
+end, read from the slots). At `sub_82289888` the Main Thread takes a finished pose
+only if clip and time agree bit for bit, else it samples natively. The game's code
+still does the clips of another type and the ones that move only part of a body (a
+bone name in `0x82DC99E8`). Plans go when the game takes resources out of its lists,
+and are made anew when the clip's header or tracks are not what they were.
+
+Checked on the build machine (qemu, both float modes) against the recompiled code:
+2.4 million bones, 0 different, six planted mistakes caught; the two threads with
+clips and speeds changing underneath: 207,000 poses, 0 wrong, 93 % from the second
+thread. On the console the first 3,000 poses and one in 256 after that are compared
+with the game's; a difference is logged and turns it off. `[anim-sample]` (with
+`bd_frame_profile`) every 10 s: poses a step, how many came from the second core, the
+Main Thread's own time, wrong guesses, part-body poses left to the game.
+
+`sincos_native.h` is bdSinCos's arithmetic, moved out of `fast_math.cpp`.
+
+### The lit pixel shaders
+
+`bd_deko3d_shadow_gather` (`tools/switch/deko3d/glsl_shadow_gather.py`): the sun
+shadow reads six 2x2 footprints a pixel with one gather each, and had a branch for
+each with four clamped fetches for footprints over the map's edge, because the shadow
+map's sampler may not clamp. A gather through sampler 0 (linear, clamp to edge) gives
+those same texels, so the bounds tests, the clamps and the branch go. All 76
+footprints in 14 shaders. Instructions, with the street's own switch values:
+buildings (`FB83DD3F5E67CEB7`) 876 -> 570, characters (`DEE2B1556C478B0C`) 1,056 ->
+750 (156 of the ones gone were only run at the edge).
+
+`bd_deko3d_fewer_registers` (uam patch 10, needs `bd_deko3d_shader_order`): with the
+branches gone the most registers are needed inside one long block (all footprints
+fetched, then all added up), where order matters. As shipped, both together:
+buildings 63 -> 50 registers, characters 63 -> 48; with the switch values folded they
+would be 47 and 44. The GPU keeps 8 warps a quarter of its SM at 64 registers, 9 at 56
+and 10 at 48.
+
+Drawing the last pass straight to the screen, as renut_nx_ultimate_base does, was
+looked at and is not possible here without changing the picture: the present applies
+the game's gamma and the TV colour curve, after everything (HUD included) has been
+blended. Its shader is cheaper instead (`gamma_correction_ps.hlsl`, deko3d only): the
+curve's six `pow()` a pixel are polynomials, at most 0.0009 of an 8-bit level away; at
+the game's exponent (0.5) all 256 levels give the same output. It took 0.9 ms.
+
+### Prefetching on the Draw Thread
+
+`bd_draw_prefetch` (`src/engine/draw_prefetch.{h,cpp}`). In the profile the waits of
+`bdSceneNodeDrawSingle` and `SetStreamSource` are a few loads. The bones' matrices are
+asked for as soon as the command list has named the bones (a line `localize.py` puts
+in the copy, `INSERTS`); the next draw's shape, command list and buffer records are
+guessed from the last frame's order (`[draw-prefetch]` says how often it held). These
+loads are ~6 % of the thread's busy time, so 1-2 ms at most, and only where the Draw
+Thread is the limit.
+
+### First console run (2026-12-31 12:51, 720p, all on)
+
+| Castle street | before (10:26 run): fps, GPU, Main update | now |
+|---|---|---|
+| Busiest | 15.9-17.3 fps, 57.7-62.6 ms, 25-26 ms | 17.6-18.6 fps, 53.2-56.8 ms, 22-23 ms |
+| Less busy | 16.9 fps, 58.8 ms, 27.4 ms | 20.5 fps, 48.9 ms, 23.2 ms |
+| Lighter | 24.7 fps, 39.9 ms, 27.5 ms | 28.7 fps, 32.6 ms, 22.8 ms |
+| Quiet | 28.9 fps, 31.9 ms, 27.2 ms | 30.0 fps, 27.3 ms, 21.5 ms |
+
+The windows held a little less to draw this time. Against a fit of the morning's
+windows by vertices and pixels (it misses by 2-3 ms), the GPU is 2-8 ms faster.
+3,000 poses identical, then 59 of 68 a step from the second core (4.7 ms there), 0.6-0.9 ms
+left on the Main Thread, no late ones. The present went 0.9 -> 0.8 ms.
+
+`[draw-prefetch]` found 0.0 %: the Main Thread also calls
+`D3DDevice_ReleaseThreadOwnership`, which ends the frame, and dropped the recorded
+order each time. Fixed: only the thread that drew ends it. The bones' prefetch did
+run: `bdSceneNodeDrawSingle` is 16 % of the Draw Thread's busy time in the busiest
+windows (34 % in the morning's profile; three windows of samples each).
+
+## Copies, switches and tiles (2026-12-31, second round)
+
+### Whole-target copies nobody needs
+
+`bd_skip_target_copies` (on; read at start). Every screen made 4.0 image copies a
+frame, the castle street 4.5. Two causes:
+- The game takes a surface again while a texture still shows what was resolved from
+  it: the picture was copied into the texture. Now the two swap images
+  (`HandOverSurfaceLocked`, `resolve.cpp`): each image goes with its view, its
+  descriptor slot and its layout. The surface can still get at its earlier picture
+  (EDRAM kept it, and on deko3d `discardTexture` does nothing, so it was there
+  before): a link the other way, copied at the next bind only if that does not
+  write over everything.
+- A fresh full-screen target starts with the picture before it. Not when the first
+  draw writes every pixel (`OverwritesTarget`, `hooks/draw.cpp`): one of the 18
+  `bd_pe_ps_*` shaders with `bd_pe_vs`, no blending, test, mask or cull in the way,
+  and triangles proven to cover the target (`quad_cover.h`). Full clears likewise.
+
+Checked on the build machine: `CoversTarget` against a rasterizer, 400,000 draws,
+98,970 claims, 0 wrong. The target code itself with a pretend GPU that tracks what
+is in each image: 800 random sequences of 4,000 steps (surfaces taken again, target
+changes, draws, clears, resolves, textures destroyed), what every draw and texture
+read sees is the same with it on and off. The same test found three mistakes in
+earlier versions. `[target-copies]` every 10 s: copies made and left out a frame,
+and why the ones made for a draw were (kind, last pixel shader).
+
+### The shaders' switches decided in advance
+
+`bd_deko3d_fold_ps_switches`, `bd_deko3d_fold_vs_switches` (on; read at start). The
+game's shaders test up to 20 bits of the draw's bool constants. The draw's first
+bool word, cut down to the bits the shader tests (`Deko3DSwitchMask`), is now part of
+the pipeline (specialization constants 930 vertex, 931 pixel), and plume writes it
+into the GLSL in place of the read. Instructions with the shadow gather, buildings
+918 -> 570 (50 -> 47 registers), characters 1,002 -> 750 (48 -> 44), the characters'
+vertex shader 522 -> 156-240 (40 -> 33-37). Most of what goes was jumped over before,
+so the gain is the tests, the registers and longer blocks, not the count. Rounding in
+the last bit can differ where uam now joins a multiply and an add across a removed
+test.
+
+A folded pipeline is made on a background thread and the ordinary one draws until it
+is there, so the first minutes in a new place run partly without. The
+compiled shaders stay in the cache, so compare second runs. At most 2,048.
+898 variants (every shader, six words each) compile, and uam's order checker finds 0
+errors in their 267,000 blocks. `[fold-switches]` every 10 s: lookups with and
+without, made, failed, queued.
+
+### Tiled caching, a trial
+
+`bd_deko3d_tiled_cache` (0 = off; 64, 128 or 256 pixels a side; read at start).
+Maxwell's tiled caching for passes with colour and depth of at least 640x360, flushed
+before every barrier and target change. Colour and depth of the scene are 12 bytes a
+pixel: 192 KB for a 128 tile, 48 KB for 64, against 256 KB of L2. Elsewhere it gave
+-4 ms (tw2de), +4 ms (vivapinata), +12.5 % a draw (N&B), nothing (SSASR). Pass times
+mean little with it on; compare the frame rate.
+
+### First console run (2026-12-31 14:17, 720p, all on, tiled caching 128)
+
+Castle street after the second warp (14:23:40 on), against the 12:51 run:
+
+| | 12:51: fps, GPU, scene pass | 14:23: fps, GPU, scene pass |
+|---|---|---|
+| Busiest | 18.6 / 17.6 fps, 53.2 / 56.8 ms, 38.7 / 40.2 | 20.1 / 19.2 fps, 48.9 / 51.7 ms, 36.1 / 36.7 |
+| Less busy | 20.5 fps, 48.9 ms, 33.6 | 22.8 fps, 44.0 ms, 29.9 |
+| Lighter | 28.7 fps, 32.6 ms, 19.2 | 29.6 fps, 29.1 ms, 16.9 |
+| Quiet | 30.0 fps, 27.3 ms | 30.0 fps, 25.1 ms |
+
+2-5 ms of GPU at nearly the same vertices and pixels. How much of it is the tiles is
+not known: everything was on. Image copies 4.5 -> 2.5 a frame, all from the images
+handed over; no starting picture was left out. One of the three a frame is made for a
+draw without vertices of its own, two for `bd_simple2d_ps`; the log now says which
+draws. `[draw-prefetch]` finds 93-95 % in the street. All folded pipelines there were
+ready (0.0 without).
+
+The first load of the street stood still for 66 s (12.6 s before it). The lit shaders
+take 8-12 s each on the console (up to eight orders are tried, uam patch 10), and the
+compiler ran at 0x2C on core 3, above the XAudio engine threads (0x2D) there: most
+likely the load waited for sound. Now the folds' compiles are marked
+(`Deko3DCompileInBackground`): priority 0x3B while only those are queued, any other
+compile goes first, and one that is under way gives up between two orders
+(`uam::interrupt`) and starts again later. The build also compiles the combinations of
+`tools/switch/deko3d/known_switches.txt` (its texts give the console's cache keys:
+checked with the one this run dumped). The console writes the ones it made to
+`logs/shader_switches.txt`, to add there.
+
+### Tiled caching measured (2026-12-31 14:57 and 15:03, 720p, same build and route)
+
+| Castle street | 128 px: K vertices, GPU, scene pass | off: K vertices, GPU, scene pass |
+|---|---|---|
+| Busiest | 1510, 50.3 ms, 36.4 | 1509, 46.1 ms, 32.2 |
+| Lighter | 727, 34.2 ms, 20.8 | 753, 33.3 ms, 19.9 |
+| Quiet | 438, 25.6 ms, 14.3 | 428, 23.6 ms, 11.9 |
+
+It costs 1-4 ms, all in the scene pass: it stays off, not worth trying again. So the
+gain over the 12:51 build is 7-11 ms of GPU in the busiest spot without it (53-57 ms
+then), not the 2-5 of the run above. The frame rate there did not move (19.7, 19.9):
+the Draw Thread is the limit too now (46.0 ms). The longest frame was 0.6-0.7 s; no
+shader was compiled on the console in the 128 run, so the freeze's fix is not proven.
+
+What the scene's draws would need to be proven opaque (for a depth pass first, see
+2026-11-16): in the buildings', characters' and foliage's shaders the output alpha is
+the base texture's alpha (1 with g_bIgnoreAlpha) x g_vObjectDiffuse.w x the vertex
+colour's alpha.
+
+## The Draw Thread's own costs per draw (2026-12-31)
+
+With the tiles off the Draw Thread (46.0 ms) is as long as the GPU (46.1 ms) in the
+castle street's busiest windows, at ~4,700 draws a frame. About a third of its samples
+are our hooks, not the game. Changed, none visible in the picture, no settings:
+
+- **Checked reads per object.** The tests in front of `bdSceneNodeDrawSingle` (small
+  shadow casters, small objects in a reflection, hidden objects) used `try_at()` 7-13
+  times an object, each taking the heap's lock and looking the page up. `live_at()`
+  (`core/live_ptr.h`) validates each page once a frame, without a lock.
+- **Vertex buffers.** `SetStreamSource` read a per-thread entry, often a slot of the
+  shared table, then two lines of the buffer's record. `FindVertexBinding`
+  (`gpu/physical_buffers.cpp`) keeps host buffer, offset and size in one line, dropped
+  by the map's generation. The per-thread tables have 1,024 places (256 before) and
+  are allocated by the threads that use them.
+- **Draw records** are made where they are sent from, not cleared, filled and copied.
+- **Thread-local lookups** in the render queue: one a record, three before.
+
+Host tests: 2.97 million queued records in order and intact. Measured (15:41 and
+15:45, 720p): 1-1.5 ms, not the 4-6 expected from the samples (mutexes 5.2 -> 1.1 %,
+memmove 10.1 -> 4.7 %, memset 2.3 -> 0):
+
+| Castle street | before (15:03): draws, Draw Thread, GPU | after (15:45): draws, Draw Thread, GPU |
+|---|---|---|
+| Busiest | 4,707, 46.0 ms, 46.1 ms (19.9 fps) | 4,547, 43.4 ms, 45.0 ms (20.9 fps) |
+| Lighter | 2,648, 28.2 ms, 33.3 ms | 2,941, 29.9 ms, 35.9 ms |
+
+`bd_gpu_profile = 2`: `[gpu-hidden-by]` now marks the draws of the four lit surface
+shaders that are provably opaque: base texture with alpha 1 everywhere
+(`gpu/texture_alpha.h`, checked when it is loaded), material alpha 1, no vertex colours
+("OPAQUE"; "OPAQUE if its vertex colours are" when those are in use). Their pixels
+against the screen's tell what drawing them first, front to back or depth only, could
+save (the toon shader's texture tint, c10.w, is left out of that check). The hardware's pixel shader counter in `[gpu-prims]` (26 M a frame) is not that
+number: the rows add up to 4-5 M.
+
+## Bone matrices copied natively, solid walls into the depth buffer first (2026-12-31)
+
+**Bones.** The hottest code of the Draw Thread is a loop in `bdSceneNodeDrawSingle`
+(0x82280E1C): for every skinned draw it gathers its bones' matrices, 64 bytes each,
+with about 150 recompiled instructions and four `memcpy` calls a bone (15 % of the
+thread's samples). `localize.py` (INSERTS) now puts `REBLUE_COPY_BONES` in front of the
+loop, which copies all but the last; the loop does that one, so it leaves every
+register as before. Tested against the game's own loop: 2.5 million bones, memory and
+registers identical; `localize_check.py` runs the same code and finds no difference
+either. No setting. Expected 4-5 ms of the busiest windows' 43-46. Measured (18:36,
+720p, against 17:48 on the build before): 2-3 ms, 6 % a draw.
+
+| Castle street | before: draws, Draw Thread, GPU | after: draws, Draw Thread, GPU |
+|---|---|---|
+| Busiest | 4,687, 43.8 ms, 45.6 ms (20.8 fps) | 4,660, 41.0 ms, 45.6 ms (21.5 fps) |
+| Second | 4,241, 40.8 ms, 47.2 ms (20.9 fps) | 4,337, 39.3 ms, 47.5 ms (20.9 fps) |
+
+The GPU is the longer of the two now.
+
+**Depth first** (`bd_depth_first`, on; read at start; `gpu/depth_first.*`, plume
+`Deko3DDrawDepthFirst`). At the first building draw of a pass that is certain to
+replace every pixel it covers, the pass's command list is cut; the depth of that draw
+and of the later ones like it is recorded into a part in front of the rest, with the
+same vertex shader and data and no pixel shader. The draws themselves stay as they
+were, and what one of them hides is no longer shaded. Certain means: texture alpha 1 in
+every texel of every level, material alpha 1, and the vertex colours' alpha 255 in every
+vertex the draw can use (read once from the buffers, at most 4,000 reads a frame, so a
+new area takes a few seconds to get there). A part ends where the target changes, is
+cleared or copied from, before the sun test, at a stencil draw, and at a draw that
+writes depth but blends with what is behind it: with a wall drawn ahead, that draw would
+blend with something else than before (found by the simulation, not by thinking). A new
+part can start after it, at most 16 a list. The game leaves blending on for everything,
+so characters and foliage are proven the same way, only to tell which of them blend.
+
+First console run (18:36): nothing was drawn ahead. The check asked for all four color
+channels, and the scene's draws write red, green and blue only (color write 7). A part
+now has the channels of its first draw, and a draw that writes another one, or writes
+depth and not all of them, ends it. `[depth-first]` also gives the reason for each
+refusal now.
+
+Second console run (19:25, 720p, every wall ahead) against the run at 18:36, in which
+nothing went ahead (the same as off):
+
+| Castle street | off: draws, GPU, scene pass | ahead: draws, GPU, scene pass | walls ahead a frame |
+|---|---|---|---|
+| Busiest | 4,660, 45.6 ms, 32.3 | 4,670, 45.1 ms, 31.8 | 896 (319 K vertices, 7.5 parts) |
+| Second | 4,337, 47.5 ms, 32.3 | 4,249, 46.8 ms, 31.6 | 627 (226 K) |
+| Lighter | 2,698, 33.3 ms, 19.9 | 2,592, 31.0 ms, 18.0 | 238 (89 K) |
+| Quiet | 1,692, 24.3 ms, 12.8 | 1,624, 22.5 ms, 11.3 | 105 (44 K) |
+
+0.5-2 ms, least where most walls are drawn twice. So since then only those go ahead
+that cover enough of the screen: the rectangle around the draw's box (from its
+vertices, read with their colours) has to hold `bd_depth_first_pixels` (16; 0: every
+wall) pixels for each vertex, plus 250 vertices' worth for the draw itself. Which walls
+go ahead never changes the picture. `[depth-first]` counts the others as "too small".
+
+First run of that (19:58): 0 too small, so the same as above (busiest 45.7 ms at 4,706
+draws, second 45.2 ms at 4,004). The box was never made: a vertex declaration's
+elements are counted with their end marker, whose usage is 0, a position. Fixed here
+and in the same loop of `OverwritesTarget` (`hooks/draw.cpp`); `[depth-first]` counts
+walls "of unknown size".
+
+Second run of that (20:22): 111-173 walls ahead a frame, 564-748 too small, none of
+unknown size. Busiest 43.4 ms at 4,450 draws, second 47.8 ms at 4,565, lighter 36.1 ms
+at 3,041: against the draws, within the runs' own spread of drawing every wall ahead
+(0-2 ms better than off).
+
+Simulated with plume's real command lists on a mock deko3d: 420 random sequences of
+4,200 commands, most draws RGB only, 220,000 draws drawn ahead: every draw with the same
+state as without it and the same final colours, channel by channel, and depths.
+
+What to expect: 1-2 ms. The buildings' pixels in `[gpu-shaders]` (3,135 K) say more
+overdraw than there is: a row also counts what is drawn between its draws without being
+a game draw (whole-screen copies: single full-screen passes show 2 and 3 screens), and
+10 alpha-tested building draws hold 1,867 K of them, two screens and 24 K. The rest is
+1,268 K on a 921 K screen. Drawing ahead costs about 1.6 ms (500 draws, 150 K
+vertices). `[depth-first]` every 10 s: how many draws, parts, and why others not. If it
+does not pay in A/B, off.
+
+Decided (2026-12-31): `bd_shadow_distance` stays 2.0 on the Switch too; the original
+console's 1.0 is not to be the base for reaching 30 fps. Seen on the console with every
+wall drawn ahead (19:25, 19:58): the picture looked right.
+
+## Hidden parts of characters left out by the GPU (2026-12-31)
+
+`bd_hidden_draws` (on; read at start; `gpu/hidden_draws.*`, plume `Deko3DTestDraw`).
+Two thirds of `bd_toon_vs_env`'s draws keep no pixel, and most belong to characters that
+are visible, so the test per object (`bd_occlusion_skip`) cannot leave them out. Per draw:
+
+1. Every eighth frame a draw's samples are counted as it is drawn. None: it is expected
+   to be hidden from then on.
+2. Such a draw is first tried in a part of its own, between the walls' depth
+   (`bd_depth_first`) and the pass: only its position (the same shader with its other
+   outputs dropped: 8,448 -> 5,632 bytes), no depth written, a little nearer than it is
+   (its shader is compiled apart), its samples counted.
+3. In the pass the draw is recorded as ever, but between two writes of Maxwell's
+   conditional rendering registers (0x1550-0x1558, as Mesa uses them for occlusion
+   queries): the GPU skips it when the two counts around its test are equal.
+4. A test that kept samples: the draw is drawn, and left alone for 60 frames.
+
+So the earlier frames only choose what is tried, and a draw is left out only when it
+fails in the same frame against depth the pass has too. deko3d has no conditional draws,
+so they prove themselves first: after each part's tests the last one is drawn again,
+writing nothing, under its own condition. Until 32 of those whose test kept samples drew
+samples again, no draw depends on a condition; one that did not turns the feature off
+until the next start. The test shaders are compiled on the console once, in the
+background after the folds.
+
+First console run (22:24, 720p): proven (388 times, none wrong), 98 % of the draws tried
+were left out.
+
+| Castle street | 18:36, neither walls nor this: draws, GPU, Draw Thread | now: draws, GPU, Draw Thread | left out a frame |
+|---|---|---|---|
+| Busiest | 4,660, 45.6 ms, 41.0 ms | 4,677, 42.6 ms, 43.1 ms | 567 (203 K vertices) |
+| Second | 4,337, 47.5 ms, 39.3 ms | 4,396, 45.0 ms, 42.7 ms | 776 (286 K) |
+| Lighter | 2,698, 33.3 ms, 26.2 ms | 2,813, 32.6 ms, 27.6 ms | 205 (74 K) |
+
+The GPU gained, but the render thread went from ~57 to ~72 % CPU, and it takes the
+cores from the Draw Thread. Its new costs: comparing all 4 KB of vertex constants for each
+test (13 % of its samples) and the vertex-alpha proofs' hash map (8 %, waiting for
+memory). Since then a test gets the registers that changed since the one before
+(`UploadState::deltaSide`), and both tables are flat with a 64-byte line an entry. And 32
+parts a list instead of 16: the limit was reached, 200-320 draws a frame were not tried.
+
+Second console run (23:14, 720p, with those changes and the capture loop put back):
+
+| Castle street | 22:24: draws, fps, GPU, Draw Thread, render thread CPU | 23:14 |
+|---|---|---|
+| Busiest | 4,677, 21.1, 42.6 ms, 43.1 ms, 33.5 ms | 4,662, 21.4, 42.9 ms, 42.1 ms, 29.5 ms |
+| Second | 4,396, 21.1, 45.0 ms, 42.7 ms, 31.2 ms | 4,079, 22.6, 43.5 ms, 37.7 ms, 24.7 ms |
+
+The render thread is back near where it was without this (27.1 and 26.0 ms at 20:22;
+the register compare 13 -> 1.7 % of its samples), the Draw Thread only 1 ms better in the
+busiest spot at the same number of draws. 728-738 draws a frame are left out, ~53 not
+tried. Conditions proven 441 times, none wrong.
+
+Simulated like the walls (210 sequences, 18,000 tests, 1,800 draws skipped): same final
+colours and depths; with the condition turned round the simulation notices. `[hidden-
+draws]` every 10 s. Not measured on the console; hoped for: ~2 ms of GPU.
+
+## Constant capture without branches: tried, taken out (2026-12-31)
+
+`CaptureDeltaConstants` (9 % of the Draw Thread's samples) looks at a skinned draw's ~200
+marked registers one by one, with a branch on whether each changed. A version without
+that branch (four at a time skipped when all are the same, otherwise each written to the
+next free place, which only moves on when it differed) gave the same output on 9 million
+registers, but on the console its share went from 9 to 13 % (22:24): it stores every
+register twice, changed or not. Back to the loop with the branch; its statistic is no
+longer a locked update.
+
+## Depth of field off by default, and then really off (2026-12-31)
+
+`bd_dof_strength = 0` only took the blur out of the picture: the run at 23:18 made as
+many full-screen passes as the one before with 1.0 (4.0 a frame, 6.0-6.6 ms) and the GPU
+was as slow. The post chain (`sub_8221B1D8`) made its five blurred copies and the
+full-screen pass all the same (2.2 ms for that pass alone, `f6ff1bed057e0fc4` in
+`[gpu-shaders]`, about 3 with the rest). At 0 that shader ends in the scene texture it
+reads, unchanged, and its result is resolved into the same texture. Now
+`bdDOFEnabledHook` (0x8221B25C) answers the chain's own test of whether the effect is on
+with no when the strength is 0, as in a scene that has none. The Switch starts at 0 (the
+user's choice); the slider is in the options, Graphics, Depth of Field, and acts at once.
+
+The bloom's composite (`620b403bcbbf1b98`) had the picture before it copied into its
+target each frame although it writes every pixel: its quad comes from a vertex buffer,
+and `OverwritesTarget` only knew quads that a draw brings along. It now reads that buffer
+(four vertices). `[target-copies]`: "into fresh targets" 3.0 -> 2.0 a frame, "left out" 1.
+
+Not wanted: `bd_shadow_update_interval` above 1 (shadows have to be drawn every frame).
+Measured (23:53 against 23:19, 720p, strength 0 in both, so the same picture):
+
+| Castle street | before: draws, fps, GPU, Draw Thread | passes left out |
+|---|---|---|
+| Busiest | 4,635, 21.4, 44.3 ms, 41.7 ms | 4,582, 21.7, 40.5 ms, 41.7 ms |
+| Second | 3,734, 23.8, 41.4 ms, 34.3 ms | 3,632, 25.2, 37.4 ms, 35.1 ms |
+| Lighter | 2,199, 29.8, 26.6 ms, 22.1 ms | 2,110, 29.9, 22.9 ms, 22.0 ms |
+| Quiet | 1,498, 30.0, 22.4 ms, 16.0 ms | 1,472, 30.0, 19.5 ms, 16.4 ms |
+
+3-4 ms of GPU; full-screen passes 4.0 -> 2.8 a frame. In the busiest spot the Draw Thread is
+the longer of the two now. The bloom's copy went as well (3.0 -> 2.0 into fresh targets) but
+with the blur, not by `OverwritesTarget`: "left out" stayed 0.
+
+## The state's lock kept between records, the node walk prefetched (2026-12-31)
+
+**One lock for many records** (`gpu/state_mutex.h`). The render thread spent ~12 % of its
+samples (23:14 and 23:18 runs) locking and unlocking `VideoState::mutex`: a draw and each
+of the seven or so state records before it. Now those records (`rq::RunKept`, the draws,
+the constants) leave it locked for the next one. Before each record the thread looks
+whether another thread is waiting for it and gives it back then, as it does before any
+other kind of record and at the end of a batch. Records of that kind may only use
+`BatchLock`, or nothing of this lock: a plain lock would wait for itself. Host test:
+four threads against a random mix of records, also under ThreadSanitizer, never two
+inside, none lost. Expected 2-3 ms of the render thread's 29 at the busiest spot; the
+Draw Thread only gets what the shared cores give back.
+
+**The walk over the model trees** (`bdSceneNodeCullTraverse`, 9-10 % of the Draw Thread):
+58 % of its samples wait for loads, the largest for a node reached through the one before
+it. `draw_prefetch::Walk` (a line `localize.py` inserts) asks for the node six further on
+in the last frame's walk, its mesh's bounds and its matrix. Prefetch instructions only:
+`bd_draw_prefetch = false` leaves it out too. `[draw-prefetch]` ends with the nodes a
+frame and how many were where the last frame had them. At most ~2 ms.
+
+`bdSceneNodeDrawSingle` (17 %) was looked at for a version by hand: 6,900 instructions,
+its samples spread thin over them (half are waits for guest loads, the largest group the
+bone matrices, 21 %; register moves to the context only 8 %). No single loop is left to
+rewrite, so it stays a machine copy. Not measured yet.
+
+## A frame's last draws sent with the frame, fewer waits and wakes (2026-12-31)
+
+Busiest castle spot after the blur went: GPU 40.5 ms, Draw Thread 41.7, so the Draw Thread
+sets the frame. Its call stacks (three runs, 20-27 fps) showed three costs of the render
+queue itself:
+
+- **The end of a frame was left behind.** The queue sends a batch every 64 draws; nothing
+  sent the rest when the game's drawing thread was done with the frame. `D3DDevice_Swap`
+  runs on the Main Thread and can only send that thread's own batch, so up to 63 draws (the
+  end of the 2D layer, the last composite) and the state after them went out with the first
+  wait of the next frame, after the picture had been shown: one frame later than with
+  `bd_render_thread = false`. `rq::EndFrame()` in `D3DDevice_ReleaseThreadOwnership`, the
+  thread's last call of a frame, sends them.
+- **Two of its waits for the render thread** (1.56 ms a frame with the Main Thread's one).
+  `D3DTexture_GetSurfaceLevel` makes a guest struct from a heap with its own lock: no wait.
+  `D3DQuery_GetData` (the sun's share, for the lens flare) needs the render thread to have
+  come to the last query's begin, where the count changes, not to have finished: two
+  counters, the same value as before.
+- **Wakes.** 2.7 % of the stacks stand in `notify_one`: the render thread has emptied the
+  queue and sleeps before the next batch comes, so each one costs a system call. 128 draws
+  or 160 KB a batch (64 and 64 before; the skinned draws' bones filled 64 KB in ~30 draws).
+
+`[render-queue]` now counts the batches a frame too. Expected: ~2 ms of the Draw Thread's
+frame.
+
+Measured (2027-01-01 09:05 against 23:53, 720p; this, the kept lock and the node walk of the
+two sections before, all in one build):
+
+| Castle street | 23:53: draws, fps, GPU, Draw Thread | 09:05 |
+|---|---|---|
+| Busiest | 4,582, 21.7, 40.5 ms, 41.7 ms | 4,610, 21.8, 40.2 ms, 41.1 ms |
+| Second | 3,632, 25.2, 37.4 ms, 35.1 ms | 3,963, 24.2, 39.6 ms, 36.2 ms |
+| Lighter | 2,110, 29.9, 22.9 ms, 22.0 ms | 2,247, 29.9, 24.0 ms, 21.9 ms |
+| Quiet | 1,472, 30.0, 19.5 ms, 16.4 ms | 1,526, 30.0, 19.6 ms, 15.7 ms |
+
+Far less than the 3-4 ms hoped for: 2 to 6 % a draw. Each did what it was for: the locks went
+from ~1.5 ms a frame of the render thread to nothing, the Draw Thread's two waits are gone, 98.9 %
+of 14,708 nodes are where the last frame had them. But the wait for the end of the frame moved to
+the Main Thread's `D3DDevice_Swap` (0.9 a frame, 1.22 ms with the other one), while the Draw Thread
+waits for that thread (4.3 -> 4.8 ms).
+Open: Present on the render thread (~2 ms of that). It needs every release of a resource to go
+through the queue, or it is freed with no fence covering it (`RetireSlot`).
+
+With a new PGO profile (recorded and built 2027-01-01, run 10:21, 720p), the same street:
+21.7 fps, GPU 40.1 ms, Draw Thread 41.5 at 4,665 draws; 24.4, 39.2, 35.8 at 3,865; 29.7, 24.3,
+22.0 at 2,205. No change: the same time a draw as with the old profile (8.9 us).
+
+The usual route against 1.3.6 (log of 2026-11-23, 540p; 720p now, 1.8 times the pixels):
+
+| | 1.3.6, 540p: fps, GPU, Draw Thread, Main Thread's update | now, 720p |
+|---|---|---|
+| Castle street, busiest | 19.8, 48.9 ms, 45.0 ms, 29.5 ms | 21.7, 40.1 ms, 41.5 ms, 22.8 ms |
+| Castle street, second | 18.7, 52.9 ms, 43.8 ms, 32.7 ms | 24.4, 39.2 ms, 35.8 ms, 23.7 ms |
+| The field with ~1,300 objects | 20.8, 29.6 ms, 38.2 ms, 27.5 ms | 22.2, 35.1 ms, 35.7 ms, 27.6 ms |
+
+A shader compile of more than 10 s (`uam_stuck_b1248ba4f030b715`) ran in the background with no
+frame waiting for it.
+
+The same route at 540p (10:31, same build), against the same 1.3.6 log (07ac211, 540p; depth of
+field on there, off now):
+
+| | 1.3.6: fps, GPU, Draw Thread, update | now |
+|---|---|---|
+| Castle street, busiest | 19.8, 48.9 ms, 45.0 ms, 29.5 ms | 21.9, 31.8 ms, 40.3 ms, 21.8 ms |
+| Castle street, second | 18.7, 52.9 ms, 43.8 ms, 32.7 ms | 23.7, 31.1 ms, 37.8 ms, 23.2 ms |
+| The field with ~1,300 objects | 20.8, 29.6 ms, 38.2 ms, 27.5 ms | 23.1, 22.3 ms, 33.3 ms, 27.8 ms |
+| Mean of the route's windows | 26.2 fps, GPU 27.7 ms | 30.9 fps, GPU 17.7 ms |
+
+The castle street is as fast at 720p (21.7, 24.4) as at 540p: the Draw Thread and the hand-over
+set the frame there. At 720p the route's mean is 28.2 fps.
+
+## Upstream again: all fixes up to 1.6.0, and the 1.7.0 development branch (2027-01-01)
+
+Base: 1.3.1 (85aae68). Read: commit messages of everything to `09fe620`, the code of
+the ones below. Nothing taken yet.
+
+- Crash fixes we lack: `04b8452` (an event actor released after the character it
+  borrowed was destroyed, upstream issue #155) and `d4b183b` (walking the children of a
+  released event, #158; frame interpolation code only). The addresses of the first exist
+  here unchanged. Not shown to be the Undersea Caverns crash.
+- `1e8ef26`, no plane reflection while nothing visible reads it: the castle street
+  draws one every second frame with ~30 objects in it, so little there; could help where
+  water is near but hidden. Needs an occlusion query around the draws that read it.
+- `caa4ceb`, `a4d280e`, particles joined in strips and left out off screen: the particle
+  draws are under 0.1 % of the Draw Thread in the slow windows. For battles, if at all.
+- `614d3fa`, native sphere test: not in the profiles of the slow windows.
+- `d527722`, `a3e9cf7`, `106fcf6`, `e7b583f`, `46da24c`: repeated state, constants,
+  pipeline binds and registry lookups skipped. Done here in our own way.

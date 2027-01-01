@@ -26,6 +26,15 @@ param(
     [switch]$PlainMemory,
     # The localized copies in place of the game functions (no bd_cpu_natives keys); needs its own PGO profile.
     [switch]$InPlace,
+    # All game code with denormals flushed to zero, without float mode switches (docs/SWITCH.md, "One float mode").
+    # Needs its own PGO profile.
+    [switch]$OneFloatMode,
+    # A build that counts what -OneFloatMode would change (denormals.txt on the SD card), in its own build folder.
+    [switch]$DenormalCensus,
+    # Names the places in the census build's denormals.txt and stops.
+    [string]$DenormalReport = "",
+    # LTO and PGO on the game code and re:Blue only, not on plume and the SDK.
+    [switch]$NoOptLibs,
     # Also the GPU test NRO (tools/switch/gputest, docs/SWITCH-deko3d.md P0.4).
     [switch]$GpuTest,
     # Leave the deko3d back end out (NVK only). With it, bd_switch_backend picks deko3d or nvk at start.
@@ -103,6 +112,15 @@ if ($PgoMerge) {
     exit 0
 }
 
+# ---------------------------------------------------------------- census report
+if ($DenormalReport) {
+    $reportFile = (Resolve-Path $DenormalReport).Path
+    Invoke-Docker @("run", "--rm", "-v", "${root}:/work", "-v", "${reportFile}:/denormals.txt:ro", "-w", "/work",
+        $HostImage, "python3", "tools/switch/denormal_census.py", ".", "--report", "/denormals.txt")
+    exit 0
+}
+if ($DenormalCensus -and ($Pgo -or $OneFloatMode)) { throw "-DenormalCensus goes without -Pgo and -OneFloatMode." }
+
 $envArgs = @("-e", "BUILD_TYPE=$BuildType")
 if ($Pgo) { $envArgs += @("-e", "PGO=$Pgo") }
 if ($Jobs -gt 0) { $envArgs += @("-e", "JOBS=$Jobs") }
@@ -111,6 +129,9 @@ if ($Lto) { $envArgs += @("-e", "LTO=1") }
 if ($NoDirectCalls) { $envArgs += @("-e", "DIRECT_CALLS=0") }
 if ($PlainMemory) { $envArgs += @("-e", "PLAIN_MEMORY=1") }
 if ($InPlace) { $envArgs += @("-e", "IN_PLACE=1") }
+if ($OneFloatMode) { $envArgs += @("-e", "ONE_FLOAT_MODE=1") }
+if ($DenormalCensus) { $envArgs += @("-e", "CENSUS=1") }
+if ($NoOptLibs) { $envArgs += @("-e", "OPT_LIBS=0") }
 if ($GpuTest) { $envArgs += @("-e", "GPUTEST=1") }
 if ($NoDeko3d) { $envArgs += @("-e", "DEKO3D=0") } else { $envArgs += @("-e", "DEKO3D=1") }
 

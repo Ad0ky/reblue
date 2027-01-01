@@ -121,9 +121,18 @@ bool CheatMenu::Poll(PPCContext &ctx, u8 *base) {
       return true;
     }
     // A movie cannot be held, and loading goes on by itself.
-    if (!both || !(pressed & (kL3 | kR3)) || busy || !REXCVAR_GET(bd_cheats) ||
-        Game::Get().LoadingScreenUp())
+    if (!both || !(pressed & (kL3 | kR3)))
       return false;
+    const char *refusal = !REXCVAR_GET(bd_cheats)          ? "bd_cheats is off"
+                          : SofdecPlayer::Playing()        ? "a movie plays"
+                          : pause.Active()                 ? "a scene is paused"
+                          : Game::Get().LoadingScreenUp()  ? "loading"
+                                                           : nullptr;
+    if (refusal) {
+      BD_INFO("[cheats] menu not opened: {}", refusal);
+      return false;
+    }
+    BD_INFO("[cheats] menu opened");
   }
 
   // The edits call engine functions, which leave their result in r3.

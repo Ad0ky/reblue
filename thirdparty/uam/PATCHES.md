@@ -57,6 +57,35 @@ Every change to upstream files is marked `SwitchWakerHD patch N`.
    ends on a barrier-setting instruction). The DKSH compiler name gains "patch 8", so every cached
    DKSH is rebuilt.
 
+9. **Instruction order and barriers** (re:Blue, 2026-12-31; `mesa-imported/codegen/nv50_ir_order.{h,cpp}`, called from
+   `Program::optimizePostRA` and `SchedDataCalculatorGM107::insertBarriers`; BSD-3-Clause; flags 65536 and 131072, off
+   unless set). After register allocation each stretch between instructions that must stay where they are (flow, joins,
+   discard, stores) gets the order with the fewest estimated clocks out of six list schedules and the original. Only
+   the order changes. The barrier plan: uam gave a read barrier to every texture, interpolation and conversion with a
+   register source and never freed it when nothing in the block overwrites that source, so long blocks shared barrier 5
+   for everything; now what waits at the same instruction shares, what is never waited for shares one, and when none is
+   free the one that costs the least extra wait is taken.
+   Check: compile `uamlib` with `-DREBLUE_ORDER_CHECK`: each block's two orders are run on symbolic values (every read
+   and every register at the end must agree) and the finished scheduling words are followed (no result used or
+   overwritten, no source overwritten, before its barrier or latency). The 290 variants: 18,699 blocks, 3,906 changed,
+   0 errors; four planted mistakes were all caught.
+
+10. **Fewer registers** (re:Blue, 2026-12-31; `mesa-imported/codegen/nv50_ir_pressure.{h,cpp}`, called from
+   `nv50_ir_generate_code` before register allocation; `DekoCompiler::CompileBest`; BSD-3-Clause; flag 262144, with
+   131072, off unless set). A shader over 48 registers is compiled again with its busiest blocks scheduled bottom up to
+   a few limits of values alive at once (48 ... 32, and the fewest), leaving the source's order only where the limit
+   asks for it. Kept: the most warps (512 registers of 32 threads a quarter of the SM, in groups of 8) for the fewest
+   estimated clocks a warp. Control flow, outputs, stores, discards, fixed registers and flags keep their order; no
+   texture passes a discard. Only the order changes (and what the allocator adds to join values).
+   Check: `-DREBLUE_ORDER_CHECK` also verifies each rescheduled block by itself (every value read after it is made,
+   effects in order): 750 blocks, 0 errors, and patch 9's checks on the finished code, 0 errors in 101,283 blocks; a
+   planted mistake was caught. Without the flag all 316 variants are byte for byte patch 9's.
+
+11. **A compile can be interrupted** (re:Blue, 2026-12-31; `uam_api.{h,cpp}`, `DekoCompiler::CompileBest`;
+   BSD-3-Clause). `uam::interrupt(true)`, from any thread, makes `CompileBest` give up before the next order patch 10
+   would try; `Result::interrupted` says so and nothing is returned. For compiles that can wait when one is needed now
+   (plume's `Deko3DCompileInBackground`). The code made is the same.
+
 Check: `uam_dksh_test` (`-DWWHD_UAM_TEST=ON`) compiles a directory of GLSL files in one process and
 compares the DKSH bytes with reference files written by the `uam` tool (target `uam_tool`), one
 process per shader.

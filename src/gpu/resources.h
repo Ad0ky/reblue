@@ -74,6 +74,12 @@ struct GuestTexture {
   bool pendingGPURead = false;
   bool reflection = false;
   bool framebufferAttached = false;
+  // 'texture' was made as a plain 2D colour or depth target: it can take the
+  // place of another such one (HandOverSurfaceLocked).
+  bool renderImage = false;
+  // Every texel of every level has alpha 1 (texture_alpha.h; only looked at
+  // for bd_depth_first and bd_gpu_profile 2).
+  bool opaque = false;
   std::unordered_map<const plume::RenderTexture *,
                      std::unique_ptr<plume::RenderFramebuffer>>
       framebuffers;
@@ -139,6 +145,10 @@ struct GuestShader {
 
   std::unique_ptr<plume::RenderShader> shader;
   const ShaderCacheEntry *shaderCacheEntry = nullptr;
+  // The bits of the draw's first bool constant word this shader tests, and
+  // whether that has been looked up (FoldedSwitches, pipeline_cache.cpp).
+  u32 switchMask = 0;
+  bool switchMaskKnown = false;
   // Spec constant shaders link a distinct RenderShader per masked
   // g_SpecConstants() value. 'shader' above is the mask-0 / hcg-HLSL variant.
   std::unordered_map<u32, std::unique_ptr<plume::RenderShader>> linkedShaders;

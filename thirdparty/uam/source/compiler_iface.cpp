@@ -1,5 +1,6 @@
 #include <cstring>
 #include <cstdlib>
+#include <algorithm>
 #include "compiler_iface.h"
 #include "uam_log.h"
 
@@ -673,6 +674,12 @@ extern "C" unsigned nv50_ir_get_banjo_flags();
 extern "C" void nv50_ir_set_banjo_flags(unsigned flags);
 
 extern "C" void nv50_ir_set_banjo_gpr_cap(int cap);
+// re:Blue (2026-12-31): nv50_ir_pressure.cpp and nv50_ir_order.cpp
+extern "C" void nv50_ir_set_pressure_limit(int limit);
+extern "C" long nv50_ir_take_plan_clocks(void);
+
+std::atomic<bool> DekoCompiler::s_interrupt{false};
+bool DekoCompiler::s_gaveUp = false;
 
 std::unique_ptr<DekoCompiler> DekoCompiler::CompileBest(pipeline_stage stage, const char* glsl, int optLevel)
 {
@@ -682,10 +689,41 @@ std::unique_ptr<DekoCompiler> DekoCompiler::CompileBest(pipeline_stage stage, co
 		explicit Cap(const char* text) { nv50_ir_set_banjo_gpr_cap(strstr(text, "SPIRV_CROSS_CONSTANT_ID_910 1u") ? 32 : 0); }
 		~Cap() { nv50_ir_set_banjo_gpr_cap(0); }
 	} cap(glsl);
+	s_gaveUp = false;
 	std::unique_ptr<DekoCompiler> best(new DekoCompiler(stage, optLevel));
+	nv50_ir_take_plan_clocks();
 	if (!best->CompileGlsl(glsl))
 		return nullptr;
 	const unsigned flags = nv50_ir_get_banjo_flags();
+	// re:Blue (2026-12-31): a shader over 48 registers also with its busiest blocks in an order that needs fewer
+	// (nv50_ir_pressure.cpp), to a few limits. Kept: the most warps (what a quarter of the SM's register file, 512
+	// registers of 32 threads, holds in groups of 8) for the fewest estimated clocks a warp.
+	if ((flags & 262144) && (flags & 131072) && best->m_dkph.num_gprs > 48)
+	{
+		const auto score = [](const DekoCompiler& c, long clocks) {
+			const uint32_t group = std::max<uint32_t>((c.m_dkph.num_gprs + 7) / 8 * 8, 32);
+			return double(512 / group) / double(std::max(clocks, 1L));
+		};
+		double bestScore = score(*best, nv50_ir_take_plan_clocks());
+		for (int limit : { 48, 44, 42, 40, 36, 32, 1 })
+		{
+			if (s_interrupt.load(std::memory_order_relaxed))
+			{
+				s_gaveUp = true;
+				return best;
+			}
+			nv50_ir_set_pressure_limit(limit);
+			std::unique_ptr<DekoCompiler> alt(new DekoCompiler(stage, optLevel));
+			const bool ok = alt->CompileTgsiOf(*best);
+			nv50_ir_set_pressure_limit(0);
+			const double altScore = ok ? score(*alt, nv50_ir_take_plan_clocks()) : 0.0;
+			if (altScore <= bestScore)
+				continue;
+			alt->TakeGlslProgram(*best);
+			best = std::move(alt);
+			bestScore = altScore;
+		}
+	}
 	if (stage != pipeline_stage_fragment || !(flags & 16))
 		return best;
 	static const unsigned drops[] = { 8, 32, 40, 512 };
